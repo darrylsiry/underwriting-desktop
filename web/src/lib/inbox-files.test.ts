@@ -57,3 +57,35 @@ test("the drop folder is the env var, else repo samples, else ./inbox", () => {
   const repoWeb = path.resolve(import.meta.dirname, "..", "..");
   assert.equal(inboxDir(repoWeb, {}), path.resolve(repoWeb, "..", "samples", "submissions"));
 });
+
+test("brokers' own punctuation is fine; only what could leave or hide in the drop folder is refused (CR-211)", () => {
+  for (const ok of ["Loss Runs (2024).pdf", "Smith & Sons ACORD 125.pdf", "O'Brien Roofing, LLC", "Acme #2 [renewal].pdf", "Día 1.pdf"]) {
+    assert.equal(isSafeName(ok), true, ok);
+  }
+  for (const bad of ["..", "../etc", "a/b", "a\\b", ".hidden", "", "   ", "a..b", "line\nbreak", "tab\there", "x".repeat(201)]) {
+    assert.equal(isSafeName(bad), false, JSON.stringify(bad));
+  }
+});
+
+test("a folder named with punctuation is listed and loads, and what it can't send is named (CR-211)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "inbox-"));
+  const folder = "Smith & Sons (renewal)";
+  fs.mkdirSync(path.join(dir, folder, "scans"), { recursive: true });
+  fs.writeFileSync(path.join(dir, folder, "Loss Runs (2024).pdf"), "%PDF-1.4");
+  fs.writeFileSync(path.join(dir, folder, ".DS_Store"), "x");
+  fs.symlinkSync("/etc/hosts", path.join(dir, folder, "hosts.pdf"));
+  const [listed] = readInbox(dir);
+  assert.equal(listed.folder, folder);
+  assert.deepEqual(listed.files.map((f) => f.name), ["Loss Runs (2024).pdf"]);
+  assert.deepEqual(listed.skipped, ["hosts.pdf (a link)", "scans (a folder)"], "dotfiles stay hidden; the rest is named");
+  assert.deepEqual(loadFolder(dir, folder, 1024).map((f) => f.name), ["Loss Runs (2024).pdf"]);
+});
+
+test("a folder that is a link is neither listed nor loaded (CR-211)", () => {
+  const dir = dropFolder();
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "elsewhere-"));
+  fs.writeFileSync(path.join(elsewhere, "secret.pdf"), "%PDF-1.4");
+  fs.symlinkSync(elsewhere, path.join(dir, "03-linked"));
+  assert.deepEqual(readInbox(dir).map((f) => f.folder), ["01-lone-star-electric"]);
+  assert.throws(() => loadFolder(dir, "03-linked", 1024), /no longer in the inbox/);
+});

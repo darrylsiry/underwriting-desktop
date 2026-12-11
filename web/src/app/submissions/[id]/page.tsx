@@ -10,7 +10,7 @@ import { quotesForSubmission } from "@/lib/quotes";
 import { closedByDecline } from "@/lib/stage";
 import { moneyExact } from "@/lib/format";
 import { plural } from "@/lib/text";
-import { dataFingerprint, getSubmission, listDocuments, missingForRating } from "@/lib/submissions";
+import { asShownInForm, dataFingerprint, getSubmission, listDocuments, missingForRating } from "@/lib/submissions";
 import {
   FIELD_DEFS, LOSS_STATUSES, SECTIONS, fieldLabel, fieldValueText, formatValue, getPath, openAttention, toInput,
   type FieldDef, type FieldMeta, type Loss, type Value,
@@ -340,7 +340,7 @@ function FieldRow({ def, value, original, meta, corrected, confirmed, conflicted
   const reason = confirmed && doubt !== "Required for rating" ? null : doubt;
   const tone = reason === "Required for rating" ? "border-l-rose-400" : corrected ? "border-l-indigo-400" : confirmed ? "border-l-emerald-400" : reason ? "border-l-amber-400" : "border-l-transparent";
   const inputClass = "w-full scroll-mt-24 rounded border px-2 py-1 text-sm";   // UX-075: a jump isn't hidden behind the sticky bar
-  const saved = toInput(def.type, value);
+  const saved = toInput(def.type, asShownInForm(def.path, value));   // CR-203: a single-line input would drop a line break
   return (
     <div className={`grid grid-cols-[180px_minmax(0,1fr)_170px] items-start gap-4 border-l-4 px-4 py-2.5 ${tone}`}>
       <label htmlFor={def.path} className="pt-1 text-sm text-slate-600">{def.label}</label>

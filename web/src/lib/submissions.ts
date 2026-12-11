@@ -6,6 +6,7 @@ import { audit } from "./audit";
 import { customerDb, policyDb } from "./db";
 import { insuredWithoutFein } from "./insureds";
 import type { ExpiringPolicy } from "./renewal-compare";
+import { AlreadyPickedUp } from "./inbox-files";
 import { INGESTION_SERVICE_URL } from "./services";
 import { ServiceError, describeServiceError, errorDetailOf } from "./service-errors";
 import {
@@ -87,7 +88,10 @@ export async function receiveSubmission(files: File[], actor: string, inboxFolde
     throw new Error(describeServiceError(err, "document reader"));
   }
   if (!res.ok) throw new Error(describeServiceError(new ServiceError(res.status, errorDetailOf(await res.text())), "document reader"));
-  return (await storeSubmission(files, await res.json(), actor, inboxFolder)).id;
+  // CR-212: a read Claude didn't finish is missing whatever only Claude reads; refuse it rather than store a half-read file.
+  const extraction: Extraction & { claude_error?: string | null } = await res.json();
+  if (extraction.claude_error) throw new Error(`Claude couldn't read the documents (${extraction.claude_error}). Nothing was saved; try again.`);
+  return (await storeSubmission(files, extraction, actor, inboxFolder)).id;
 }
 
 export function filesForm(files: File[]): FormData {
@@ -124,7 +128,7 @@ export async function storeSubmission(
   } catch (err) {
     await client.query("ROLLBACK");
     if ((err as { code?: string }).code === "23505" && inboxFolder) {
-      throw new Error(`${inboxFolder} was already picked up from the inbox`);
+      throw new AlreadyPickedUp(inboxFolder);   // CR-229: the inbox route tells this apart from a failed save
     }
     throw err;
   } finally {
@@ -175,6 +179,14 @@ export function dataFingerprint(data: SubmissionData): string {
 }
 
 /**
+ * CR-203: a stored value as intake's form shows it. Every text field but the description is a single-line input, which
+ * drops a line break, so one shows as ", " (as ingestion now writes it), and an untouched field isn't a correction.
+ */
+export function asShownInForm(path: string, v: Value): Value {
+  return typeof v === "string" && path !== "operations.description" ? v.replace(/\s*\n\s*/g, ", ") : v;
+}
+
+/**
  * Apply the underwriter's edits; each changed field is audited with before/after, and the loss rows as one change (UX-058).
  * Returns how many fields and loss rows changed.
  * `fingerprint` is the data the form showed: if someone saved since, refuse rather than revert their edits.
@@ -190,7 +202,7 @@ export async function saveReview(id: string, inputs: Record<string, string>, act
       if (!(def.path in inputs)) continue;
       const after = fromInput(def, inputs[def.path]);
       const before = getPath(data, def.path);
-      if (!sameValue(before, after)) {
+      if (!sameValue(asShownInForm(def.path, before), after)) {   // CR-203
         setPath(data, def.path, after);
         changes.push({ path: def.path, before, after });
       }

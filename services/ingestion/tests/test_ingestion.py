@@ -1,6 +1,9 @@
 import asyncio
+import base64
 import io
 import json
+import shutil
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -20,7 +23,7 @@ from app.contract import contract
 from app.documents import Document, load
 from app.main import app
 from app.responses import ExtractResponse
-from app.schema import FieldValue, Loss, NormalizeError, normalize
+from app.schema import FieldValue, Loss, NormalizeError, UnreadLoss, normalize
 from tests.conftest import SAMPLES, case_files, fillable_pdf
 
 
@@ -58,6 +61,9 @@ def test_email_attachment_records_parent():
     ("applicant.name", "Acme\x0b Roofing\x01", "Acme Roofing"),  # CR-134
     ("applicant.dba", "\x0b\x01", None),
     ("operations.description", "Line one\nLine\ttwo", "Line one\nLine\ttwo"),
+    # CR-203: a single-line field can't keep a line break (the intake input drops it), so it reads as a comma.
+    ("applicant.street", "123 Main St\nSuite 4", "123 Main St, Suite 4"),
+    ("producer.agency", "Gulf Coast E&S \r\n  Partners", "Gulf Coast E&S, Partners"),
 ])
 def test_normalize(path, raw, value):
     assert normalize(path, raw) == value
@@ -377,26 +383,29 @@ def form_doc(**fields) -> Document:
 
 
 def test_loss_row_without_a_date_is_named_in_a_warning():
-    """CR-123: a $150,000 open claim typed without a date used to vanish, firing no referral."""
-    _, losses, warnings = acord.extract(form_doc(
+    """CR-123: a $150,000 open claim typed without a date used to vanish, firing no referral.
+    CR-226: it stays out of the loss history, but comes back as written so the referral rules still see it."""
+    _, losses, warnings, unread = acord.extract(form_doc(
         LossHistory_OccurrenceDescription_A="Scaffold fall", LossHistory_TotalIncurredAmount_A="$150,000",
         LossHistory_ClaimStatusCode_A="Open"))
     assert losses == []
     assert warnings == ["app.pdf: loss row A has no date and was not read (Scaffold fall, $150,000)"]
+    assert unread == [UnreadLoss("", "Scaffold fall", "$150,000", "Open", "app.pdf")]
 
 
 def test_loss_row_without_an_amount_is_kept_and_named_in_a_warning():
-    _, [loss], warnings = acord.extract(form_doc(
+    _, [loss], warnings, unread = acord.extract(form_doc(
         LossHistory_OccurrenceDate_B="03/18/2024", LossHistory_OccurrenceDescription_B="Trip"))
     assert (loss.date, loss.incurred) == ("2024-03-18", 0)
     assert warnings == ["app.pdf: loss row B has no amount and was read as $0 (03/18/2024, Trip)"]
+    assert unread == []
 
 
 def test_blank_and_complete_loss_rows_warn_about_nothing():
-    _, [loss], warnings = acord.extract(form_doc(
+    _, [loss], warnings, unread = acord.extract(form_doc(
         LossHistory_OccurrenceDate_A="03/18/2024", LossHistory_OccurrenceDescription_A="Trip",
         LossHistory_TotalIncurredAmount_A="$8,200", LossHistory_ClaimStatusCode_A="Closed"))
-    assert loss.incurred == 8200 and warnings == []
+    assert loss.incurred == 8200 and warnings == [] and unread == []
 
 
 def app_and_loss_run() -> list[Document]:
@@ -784,7 +793,8 @@ def stored_claude(monkeypatch, **reply):
     """Claude "on" returning `reply` as ClaudeResult fields, document_types included."""
     def extract(docs, classes, **_):
         return claude.ClaudeResult(reply.get("fields", []), reply.get("losses", []), [], "fake", {},
-                                   document_types=reply.get("document_types", {}))
+                                   document_types=reply.get("document_types", {}),
+                                   unread_losses=reply.get("unread_losses", []))
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
     monkeypatch.setattr(claude, "extract", extract)
 
@@ -962,3 +972,198 @@ def test_claude_doesnt_overrule_a_loss_run_with_its_own_terms(monkeypatch):
     stored_claude(monkeypatch, document_types={"lr.pdf": "other"})
     result = pipeline.run([("lr.pdf", fillable_pdf("LOSS RUN REPORT - VALUED AS OF 10/01/2026", {}))], classes=[])
     assert result["documents"][0]["doc_type"] == "loss_run"
+
+
+# --- a failed Claude read is reported, not passed off as a result (CR-212) ---
+
+def test_a_failed_claude_read_is_named_in_the_result(monkeypatch):
+    """CR-212: the web tier stores a result as it comes, so the failure has to be a field it can refuse on, not a warning."""
+    def fails(docs, classes, **_):
+        raise claude.ExtractionError("Claude API error 529: overloaded")
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    monkeypatch.setattr(claude, "extract", fails)
+    result = pipeline.run(case_files("01"), classes=[])
+    assert result["claude_error"] == "Claude API error 529: overloaded"
+    assert ExtractResponse.model_validate(result).claude_error == result["claude_error"]
+
+
+def test_a_read_claude_finished_or_never_made_carries_no_claude_error(monkeypatch):
+    assert pipeline.run(case_files("01"), classes=[], use_claude=False)["claude_error"] is None
+    assert pipeline.run(case_files("01"), classes=[])["claude_error"] is None   # no API key: Claude is off, as before
+    fake_claude(monkeypatch)
+    assert pipeline.run(case_files("01"), classes=[])["claude_error"] is None
+
+
+def test_the_stream_and_extract_bodies_carry_the_claude_error(monkeypatch):
+    fake_sdk(monkeypatch, FakeStream([ConnectionResetError("peer closed the connection mid-stream")]))
+    files = [("files", (name, data)) for name, data in case_files("01")]
+    client = TestClient(app)
+    assert "peer closed" in client.post("/extract", files=files).json()["claude_error"]
+    with client.stream("POST", "/extract/stream", files=files) as res:
+        last = [json.loads(line) for line in res.iter_lines() if line][-1]
+    assert last["type"] == "result" and "peer closed" in last["result"]["claude_error"]
+
+
+# --- a loss row that can't be read still reaches the referral rules (CR-226) ---
+
+def test_a_loss_row_with_an_unreadable_date_or_amount_comes_back_as_written():
+    _, losses, warnings, unread = acord.extract(form_doc(
+        LossHistory_OccurrenceDate_A="2023", LossHistory_OccurrenceDescription_A="Scaffold fall",
+        LossHistory_TotalIncurredAmount_A="$150,000", LossHistory_ClaimStatusCode_A="O",
+        LossHistory_OccurrenceDate_B="06/18/2024", LossHistory_OccurrenceDescription_B="Water damage",
+        LossHistory_TotalIncurredAmount_B="TBD", LossHistory_ClaimStatusCode_B="Open"))
+    assert losses == []
+    assert unread == [UnreadLoss("2023", "Scaffold fall", "$150,000", "Open", "app.pdf"),
+                      UnreadLoss("06/18/2024", "Water damage", "TBD", "Open", "app.pdf")]
+    assert warnings == ["app.pdf: loss row A was not read (Scaffold fall, $150,000): date: '2023' is not a date",
+                        "app.pdf: loss row B was not read (Water damage, TBD): amount: 'TBD' is not a number"]
+
+
+def test_a_claude_loss_row_with_an_unreadable_date_is_named_and_kept_for_the_rules():
+    reply = {"fields": [], "notes": [], "loss_history": [
+        {"date": "2023", "description": "Scaffold fall", "incurred": 150000, "status": "Open", "source_document": "lr.pdf"},
+        {"date": "03/18/2024", "description": "Trip", "incurred": 8200, "status": "Closed", "source_document": "lr.pdf"}]}
+    result = claude._parse(reply, "fake", USAGE)
+    assert [loss.date for loss in result.losses] == ["2024-03-18"]
+    assert result.unread_losses == [UnreadLoss("2023", "Scaffold fall", "$150,000", "Open", "lr.pdf")]
+    assert result.warnings == ["lr.pdf: loss row was not read (Scaffold fall, $150,000): date: '2023' is not a date"]
+
+
+def test_unread_loss_rows_reach_the_result_from_both_readers(monkeypatch):
+    stored_claude(monkeypatch, unread_losses=[UnreadLoss("", "Roof leak", "$40,000", "Open", "lr.pdf")])
+    app_pdf = fillable_pdf("INSURANCE APPLICATION", {
+        "NamedInsured_FullName_A": "Acme LLC", "LossHistory_OccurrenceDescription_A": "Scaffold fall",
+        "LossHistory_TotalIncurredAmount_A": "$150,000", "LossHistory_ClaimStatusCode_A": "Open"})
+    result = pipeline.run([("app.pdf", app_pdf), ("lr.pdf", fillable_pdf("LOSS RUN", {}))], classes=[])
+    assert result["submission"]["loss_history"] == []
+    assert result["unread_losses"] == [
+        {"date": "", "description": "Scaffold fall", "incurred": "$150,000", "status": "Open", "source_document": "app.pdf"},
+        {"date": "", "description": "Roof leak", "incurred": "$40,000", "status": "Open", "source_document": "lr.pdf"}]
+    ExtractResponse.model_validate(result)
+
+
+# --- an email whose text is in a charset that isn't recognized (CR-210) ---
+
+def test_an_unknown_charset_costs_the_body_its_odd_characters_not_the_email():
+    pdf = base64.b64encode(fillable_pdf("LOSS RUN", {})).decode()
+    eml = ("From: broker@example.com\r\nSubject: Submission\r\nMIME-Version: 1.0\r\n"
+           'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+           '--b\r\nContent-Type: text/plain; charset="unknown-8bit"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'
+           "Gross receipts are $650,000 \xa3.\r\n"
+           '--b\r\nContent-Type: application/pdf; name="loss-run.pdf"\r\nContent-Disposition: attachment; filename="loss-run.pdf"\r\n'
+           f"Content-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--b--\r\n").encode("latin-1")
+    body, run = load("mail.eml", eml)
+    assert "Gross receipts are $650,000" in body.text and run.filename == "loss-run.pdf" and run.doc_type == "loss_run"
+    assert body.skipped == ["mail.eml: the email's text is in a character set that isn't recognized (unknown-8bit); "
+                            "it was read as UTF-8, so some characters may show as �"]
+    assert "$650,000 �." in body.text
+    result = pipeline.run([("mail.eml", eml)], classes=[], use_claude=False)
+    assert [d["filename"] for d in result["documents"]] == ["mail.eml", "loss-run.pdf"]
+    assert not any("could not be read" in w for w in result["warnings"])
+
+
+# --- a scan-to-email message whose only part is the PDF (CR-213) ---
+
+def test_an_email_that_is_only_an_attachment_keeps_it():
+    msg = EmailMessage()
+    msg["From"], msg["Subject"] = "scanner@example.com", "Scan from MFP-3"
+    msg.set_content(fillable_pdf("LOSS RUN", {}), maintype="application", subtype="pdf", filename="loss-run.pdf")
+    body, run = load("scan.eml", msg.as_bytes())
+    assert body.doc_type == "broker_email" and "Scan from MFP-3" in body.text and body.skipped == []
+    assert (run.filename, run.doc_type, run.parent) == ("loss-run.pdf", "loss_run", "scan.eml")
+
+
+def test_a_plain_one_part_email_is_still_only_its_body():
+    msg = EmailMessage()
+    msg["From"], msg["Subject"] = "broker@example.com", "Submission"
+    msg.set_content("Gross receipts are $650,000.")
+    [body] = load("mail.eml", msg.as_bytes())
+    assert "$650,000" in body.text and body.skipped == []
+
+
+# --- the upload endpoint shares the extraction cap, and stops when its caller gives up (CR-219) ---
+
+def test_extract_takes_a_slot_like_the_stream(monkeypatch):
+    import app.main as main
+    monkeypatch.setattr(main, "rateable_classes", lambda: [])
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(main, "_stream_slots", slots)
+    client = TestClient(app)
+    files = [("files", ("a.txt", b"hello"))]
+
+    assert slots.acquire(blocking=False)  # an extraction is already running
+    res = client.post("/extract", files=files)
+    assert res.status_code == 503 and res.headers["retry-after"] == "60"
+    slots.release()
+
+    for _ in range(2):  # a finished extraction gives its slot back
+        assert client.post("/extract", files=files).status_code == 200
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+def test_a_caller_giving_up_on_extract_cancels_it_and_frees_its_slot(monkeypatch, spec_version):
+    """CR-219: the web tier gives up after 300 s; the Claude call it started used to run on regardless."""
+    import app.main as main
+    slots = threading.BoundedSemaphore(1)
+    monkeypatch.setattr(main, "_stream_slots", slots)
+    monkeypatch.setattr(main, "rateable_classes", lambda: [])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+    started, saw_cancel = threading.Event(), threading.Event()
+
+    def slow_extract(docs, classes, cancel=None, **_):
+        started.set()
+        if cancel is not None and cancel.wait(5):
+            saw_cancel.set()
+        raise claude.ExtractionError("stopped")
+
+    monkeypatch.setattr(claude, "extract", slow_extract)
+    request = httpx.Request("POST", "http://test/extract", files=[("files", ("a.txt", b"hello"))])
+    body = request.read()
+
+    async def give_up_once_it_has_started():
+        incoming = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def receive():
+            if incoming:
+                return incoming.pop(0)
+            while not started.is_set():
+                await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if spec_version == "2.4" and started.is_set():
+                raise OSError("client disconnected")
+
+        with suppress(ClientDisconnect, OSError):
+            await asyncio.wait_for(app(stream_scope(request, spec_version), receive, send), timeout=5)
+
+    asyncio.run(give_up_once_it_has_started())
+    assert saw_cancel.wait(5), "the extractor never saw the cancel"
+    for _ in range(100):  # the worker releases its slot just after the extractor returns
+        if slots.acquire(blocking=False):
+            break
+        time.sleep(0.02)
+    else:
+        pytest.fail("the slot was never released")
+
+
+# --- the scoring command once the inbox has topped itself up (CR-241) ---
+
+def test_scoring_skips_folders_without_ground_truth(monkeypatch, tmp_path, capsys):
+    from app import score
+    case = next((SAMPLES / "submissions").glob("01*"))
+    shutil.copytree(case, tmp_path / "submissions" / case.name)
+    (tmp_path / "ground_truth").mkdir()
+    shutil.copy(SAMPLES / "ground_truth" / f"{case.name}.json", tmp_path / "ground_truth")
+    generated = tmp_path / "submissions" / "20261030-1432-suncoast-roofing-llc"
+    generated.mkdir()
+    (generated / "note.txt").write_text("a generated submission has no ground truth")
+    monkeypatch.setattr(score, "rateable_classes", lambda: [])
+    monkeypatch.setattr(sys, "argv", ["score", str(tmp_path), "--no-claude"])
+
+    score.main()
+    out = capsys.readouterr().out
+    assert case.name in out and "suncoast" not in out
+    assert "Accuracy on ground-truth fields:" in out
+    assert "1 folder(s) without ground truth skipped" in out

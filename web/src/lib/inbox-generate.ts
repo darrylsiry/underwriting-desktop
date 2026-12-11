@@ -7,7 +7,7 @@ import { money as dollars } from "./format.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFForm, type PDFPage } from "pdf-lib";
-import { folderTitle, readInbox } from "./inbox-files.ts";
+import { readInbox } from "./inbox-files.ts";
 import type { Loss } from "./submission";
 import { between, buildSyntheticCase, rng, weighted, type SyntheticCase } from "./synthetic-risk.ts";
 
@@ -403,11 +403,13 @@ function sweepStaleTemp(dir: string, now: Date) {
 export async function generateInboxSubmissions(dir: string, count: number, now = new Date()): Promise<GeneratedSubmission[]> {
   sweepStaleTemp(dir, now);
   const r = rng(hash(inboxStamp(now)) ^ count);
-  const taken = new Set(readInbox(dir).map((f) => folderTitle(f.folder)));
+  const taken = new Set(readInbox(dir).map((f) => f.folder.replace(/^\d{8}-\d{4}-/, "")));   // slugs, as buildSyntheticCase compares (CR-227)
   const out: GeneratedSubmission[] = [];
   for (let attempts = 0; out.length < count && attempts < count * 3; attempts++) {
     const effective = new Date(now.getTime() + between(r, 20, 75) * 86_400_000).toISOString().slice(0, 10);
+    const before = taken.size;
     const c = buildSyntheticCase(r, { effective, referrals: "any" }, taken);
+    if (taken.size === before) continue;   // CR-227: its tries found only companies already in the folder
     if (fs.existsSync(path.join(dir, `${inboxStamp(now)}-${c.slug}`))) continue;   // same minute, same case: already there
     out.push(await writeSubmission(dir, c, weighted(r, FORMATS), now));
   }

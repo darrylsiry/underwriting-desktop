@@ -8,9 +8,15 @@ import { ASSUMED_INPUTS, UW_AUTHORITY_PCT, type Clearance, type RatingInputs, ty
 
 export type Flag = { code: string; severity: "refer" | "warn"; title: string; detail: string };
 
+/**
+ * A claim row ingestion couldn't put in the loss history (no date, or a date or amount it couldn't read), as written (CR-226).
+ * The ingestion service sends these as `unread_losses`; files stored before it did have none.
+ */
+export type UnreadLoss = { date: string; description: string; incurred: string; status: string; source_document: string };
+
 export type ReferralContext = {
   data: SubmissionData;
-  extraction: Pick<Extraction, "fields" | "documents">;
+  extraction: Pick<Extraction, "fields" | "documents"> & { unread_losses?: UnreadLoss[] };
   correctedFields: string[];
   /** Values the underwriter confirmed without changing (UX-088): they settle an inference or an assumption like a correction. */
   confirmedFields?: string[];
@@ -107,6 +113,13 @@ export function referralFlags(ctx: ReferralContext): Flag[] {
       ? `${expiring.claims} claims on the expiring policy, ${money(expiring.incurred)} incurred`
       : `${losses.length} claims in the loss history, ${money(total)} incurred`);
   }
+  // CR-226: a claim row ingestion couldn't read never reached the two rules above, however large or open it is.
+  const unreadRows = ctx.extraction.unread_losses ?? [];
+  if (unreadRows.length) {
+    add("LOSS_ROW_NOT_READ", "refer", "Loss row not read",
+      unreadRows.map((l) => `${l.source_document}: ${l.description || "no description"} (${l.date || "no date"}, ${l.incurred || "no amount"}, ${l.status || "no status"})`).join("; ")
+      + `; not in the loss history, so the large-claim and frequency rules haven't counted ${unreadRows.length === 1 ? "it" : "them"}`);
+  }
   if (inputs.subcontracted_pct >= LIMITS.noCoiSubPct && !inputs.subcontractor_coi_required) {
     add("UNINSURED_SUBS", "refer", "Subcontractors without COIs",
       `${inputs.subcontracted_pct}% of work subcontracted and certificates of insurance aren't required`);
@@ -165,7 +178,8 @@ export function referralFlags(ctx: ReferralContext): Flag[] {
   const lossRuns = ctx.extraction.documents.filter((d) => d.doc_type === "loss_run");
   const unread = lossRuns.filter((d) => d.method === "not_read").map((d) => d.filename);
   if (unread.length) {
-    add("NO_LOSS_RUNS", "warn", "Loss run not read", `${unread.join(", ")} was not read, so its claims have not been checked; read it before quoting, or request ${lossRunYears(years)} of currently valued loss runs`);
+    // CR-212: nothing reads a stored file's documents again, so the underwriter is the one to read it.
+    add("NO_LOSS_RUNS", "warn", "Loss run not read", `${unread.join(", ")} was not read when the file came in, so its claims aren't in the loss history; open it and add them on intake before quoting, or request ${lossRunYears(years)} of currently valued loss runs`);
   } else if (!lossRuns.length) {
     add("NO_LOSS_RUNS", "warn", "No loss runs", `No loss run was submitted; request ${lossRunYears(years)} of currently valued loss runs`);
   }

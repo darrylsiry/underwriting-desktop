@@ -47,6 +47,9 @@ FIELDS: dict[str, str] = {
     "prior.premium": "int",
 }
 
+# Text fields that keep their line breaks; intake shows every other text field on one line (CR-203).
+MULTI_LINE = {"operations.description"}
+
 # What the rating service needs before a submission can be rated.
 REQUIRED_FOR_RATING = [
     "operations.class_code", "operations.gross_receipts", "operations.states", "applicant.state",
@@ -118,6 +121,17 @@ class Loss:
         self.status = normalize_status(clean_text(self.status))
 
 
+@dataclass
+class UnreadLoss:
+    """A claim row that couldn't go in the loss history (no date, or a date or amount that isn't one), kept as written
+    so the referral rules can still refer it (CR-226)."""
+    date: str
+    description: str
+    incurred: str
+    status: str
+    source_document: str
+
+
 class NormalizeError(ValueError):
     pass
 
@@ -131,7 +145,9 @@ def normalize(path: str, raw) -> object:
     if not text:
         return None
     if kind == "str":
-        return text
+        # CR-203: only the description is edited in a multi-line box. A single-line input drops a line break, and
+        # the next save recorded the run-together text as the underwriter's correction.
+        return text if path in MULTI_LINE else re.sub(r"\s*\n\s*", ", ", text)
     if kind == "state":
         if not re.fullmatch(r"[A-Za-z]{2}", text):
             raise NormalizeError(f"{path}: {text!r} is not a 2-letter state")

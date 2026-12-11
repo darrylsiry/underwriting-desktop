@@ -6,7 +6,7 @@ import threading
 import time
 import urllib.request
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -17,8 +17,10 @@ RATING_SERVICE_URL = os.environ.get("RATING_SERVICE_URL", "http://localhost:8001
 # One broker submission is a handful of documents; cap direct callers like the web tier does (25 MB).
 MAX_FILES = int(os.environ.get("MAX_UPLOAD_FILES", "20"))
 MAX_TOTAL_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
-# Each stream holds a thread and its uploads in memory for as long as Claude takes; beyond this, callers get a 503.
+# Each extraction, streamed or not (CR-219), holds a thread and its uploads in memory for as long as Claude takes;
+# beyond this, callers get a 503.
 _stream_slots = threading.BoundedSemaphore(int(os.environ.get("MAX_CONCURRENT_EXTRACTIONS", "8")))
+BUSY = "Too many extractions are running; try again in a minute"
 
 app = FastAPI(
     title="Ingestion Service",
@@ -76,17 +78,36 @@ async def read_uploads(files: list[UploadFile]) -> list[tuple[str, bytes]]:
 
 
 @app.post("/extract", response_model=ExtractResponse)
-async def extract(files: list[UploadFile] = File(..., description="Every document in one submission"),
+async def extract(request: Request, files: list[UploadFile] = File(..., description="Every document in one submission"),
                   use_claude: bool = True):
     """Upload one submission's documents (PDF, EML, DOCX, TXT) and get back the canonical submission JSON.
 
     Fillable ACORD-style PDFs are read from their form fields; everything else goes to Claude.
     """
     uploads = await read_uploads(files)
+    # CR-219: uploads take a slot like the stream does, and a caller that gives up (the web tier's 300 s timeout)
+    # stops the Claude call it started instead of leaving it to run on.
+    if not _stream_slots.acquire(blocking=False):
+        raise HTTPException(503, BUSY, headers={"Retry-After": "60"})
+    cancel = threading.Event()
+
+    def work() -> dict:
+        try:
+            return pipeline.run(uploads, rateable_classes(), use_claude=use_claude, cancel=cancel)
+        finally:
+            _stream_slots.release()
+
     # Parsing and the Claude call are synchronous and can take minutes; run them in the threadpool
     # so /health and other requests keep being served meanwhile.
-    classes = await run_in_threadpool(rateable_classes)
-    return await run_in_threadpool(pipeline.run, uploads, classes, use_claude=use_claude)
+    task = asyncio.ensure_future(run_in_threadpool(work))
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.25)
+            if not task.done() and not cancel.is_set() and await request.is_disconnected():
+                cancel.set()
+        return task.result()
+    finally:
+        cancel.set()
 
 
 class _CancelOnClose(StreamingResponse):
@@ -111,7 +132,7 @@ async def extract_stream(files: list[UploadFile] = File(..., description="Every 
     or `error`. Every event carries `t`, seconds since the request started."""
     uploads = await read_uploads(files)
     if not _stream_slots.acquire(blocking=False):
-        raise HTTPException(503, "Too many extractions are running; try again in a minute", headers={"Retry-After": "60"})
+        raise HTTPException(503, BUSY, headers={"Retry-After": "60"})
     events: queue.Queue = queue.Queue()
     cancel = threading.Event()
     started = time.monotonic()

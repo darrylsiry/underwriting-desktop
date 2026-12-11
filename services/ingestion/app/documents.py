@@ -113,6 +113,11 @@ def _attachments(part, body):
     """Every file in a message, however it is nested: iter_attachments misses those inside multipart/alternative
     and multipart/related (CR-169). A forwarded message stops the walk and keeps its warning; a logo an HTML
     body shows by Content-ID isn't a document."""
+    if not part.is_multipart():
+        # CR-213: a scan-to-email device sends one part, the PDF itself, so the message is its own attachment.
+        if part is not body and (part.get_filename() or part.get_content_maintype() != "text"):
+            yield part
+        return
     for sub in part.iter_parts():
         if sub.get_content_type() == "message/rfc822":
             yield sub
@@ -124,11 +129,26 @@ def _attachments(part, body):
             yield sub
 
 
+def _body_text(filename: str, body, skipped: list[str]) -> str:
+    """The email's text. CR-210: a charset Python doesn't know (unknown-8bit, say) raised LookupError, and the
+    whole email, attachments included, was reported unreadable; read such text as UTF-8 and say so."""
+    if body is None:
+        return ""
+    try:
+        return body.get_content()
+    except (LookupError, UnicodeError):
+        skipped.append(f"{filename}: the email's text is in a character set that isn't recognized "
+                       f"({body.get_content_charset()}); it was read as UTF-8, so some characters may show as \ufffd")
+        return (body.get_payload(decode=True) or b"").decode("utf-8", "replace")
+
+
 def _email(filename: str, data: bytes) -> list[Document]:
     msg = email.message_from_bytes(data, policy=policy.default)
     body = msg.get_body(preferencelist=("plain", "html"))
     header = "\n".join(f"{h}: {msg[h]}" for h in ("From", "To", "Date", "Subject") if msg[h])
-    main = Document(filename, "broker_email", "text/plain", text=f"{header}\n\n{body.get_content() if body else ''}")
+    skipped: list[str] = []
+    main = Document(filename, "broker_email", "text/plain", text=f"{header}\n\n{_body_text(filename, body, skipped)}",
+                    skipped=skipped)
     docs = [main]
     for part in _attachments(msg, body):
         name = part.get_filename() or "attachment"

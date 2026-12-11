@@ -234,3 +234,24 @@ test("a value confirmed with the broker is no longer an assumption or an inferen
   assert.deepEqual(codes(inferred), ["warn:CLASS_INFERRED"]);
   assert.deepEqual(codes({ ...inferred, confirmedFields: ["operations.class_code"] }), []);
 });
+
+test("a claim row ingestion couldn't read refers until someone has looked at it (CR-226)", () => {
+  const unreadRows = [
+    { date: "", description: "Scaffold fall", incurred: "$150,000", status: "Open", source_document: "app.pdf" },
+    { date: "06/18/2024", description: "Water damage", incurred: "TBD", status: "Open", source_document: "app.pdf" },
+  ];
+  const c = ctx({ extraction: { ...ctx().extraction, unread_losses: unreadRows } });
+  assert.deepEqual(codes(c), ["refer:LOSS_ROW_NOT_READ"]);
+  const flag = referralFlags(c)[0];
+  assert.equal(flag.title, "Loss row not read");
+  assert.equal(flag.detail, "app.pdf: Scaffold fall (no date, $150,000, Open); app.pdf: Water damage (06/18/2024, TBD, Open); "
+    + "not in the loss history, so the large-claim and frequency rules haven't counted them");
+  // Stored before ingestion kept such rows: there are none to refer.
+  assert.deepEqual(codes(ctx()), []);
+});
+
+test("a loss run that wasn't read says who reads it now (CR-212)", () => {
+  const unread = ctx({ extraction: { fields: {}, documents: [{ filename: "losses.pdf", doc_type: "loss_run" as const, parent: null, method: "not_read" as const }] } });
+  assert.equal(referralFlags(unread)[0].detail, "losses.pdf was not read when the file came in, so its claims aren't in the loss history; "
+    + "open it and add them on intake before quoting, or request 5 years of currently valued loss runs");
+});

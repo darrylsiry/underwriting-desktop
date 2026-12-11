@@ -100,11 +100,12 @@ export function buildSyntheticCase(r: Rng, o: { effective: string; referrals: Re
   const c = CLASSES[code];
   if (trips === null && ROOFING_CLASSES.includes(code) && o.referrals !== "none") trips = "ROOFING";
   const home = trips === "NY_LABOR_LAW" ? "NY" : weighted(r, Object.entries(STATE_WEIGHTS));
+  // CR-227: `taken` holds slugs, all a drop folder's name keeps of a company: a title rebuilt from one has lost "Inc."'s dot.
   let name = "";
-  for (let tries = 0; tries < 20 && (!name || taken.has(name)); tries++) {
+  for (let tries = 0; tries < 20 && (!name || taken.has(slugify(name))); tries++) {
     name = `${pick(r, PLACES[home])} ${pick(r, c.trades)} ${pick(r, SUFFIXES)[0]}`;
   }
-  taken.add(name);
+  taken.add(slugify(name));
   const entityType = (SUFFIXES.find(([s]) => name.endsWith(s)) ?? SUFFIXES[0])[1];
   const [city, zipPrefix] = pick(r, CITIES[home]);
   const states = r() < 0.6 ? [home] : [...new Set([home, ...NEIGHBORS[home]])];

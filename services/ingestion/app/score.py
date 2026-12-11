@@ -63,11 +63,16 @@ def main() -> None:
 
     classes = rateable_classes()
     totals = {"correct": 0, "wrong": 0, "missed": 0, "extra": 0}
+    skipped = 0
     print(f"{'case':28} {'correct':>8} {'wrong':>6} {'missed':>7} {'extra':>6}  losses   tokens in/out")
     for case_dir in sorted((args.samples / "submissions").iterdir()):
         if not case_dir.is_dir() or (args.case and not case_dir.name.startswith(args.case)):
             continue
-        truth = json.loads((args.samples / "ground_truth" / f"{case_dir.name}.json").read_text())
+        truth_file = args.samples / "ground_truth" / f"{case_dir.name}.json"
+        if not truth_file.exists():  # CR-241: the inbox writes generated submissions here, with nothing to score them against
+            skipped += 1
+            continue
+        truth = json.loads(truth_file.read_text())
         s = score_case(case_dir, truth, classes, not args.no_claude)
         for k in totals:
             totals[k] += len(s["rows"][k])
@@ -85,6 +90,8 @@ def main() -> None:
     graded = totals["correct"] + totals["wrong"] + totals["missed"]
     print(f"\nAccuracy on ground-truth fields: {totals['correct']}/{graded} = {totals['correct'] / max(graded, 1):.1%}"
           f"  (wrong {totals['wrong']}, missed {totals['missed']}, extra {totals['extra']})")
+    if skipped:
+        print(f"{skipped} folder(s) without ground truth skipped")
 
 
 if __name__ == "__main__":

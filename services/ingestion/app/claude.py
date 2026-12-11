@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import anthropic
 
 from app.documents import Document
-from app.schema import FIELDS, FieldValue, Loss, NormalizeError, normalize, to_date
+from app.schema import FIELDS, FieldValue, Loss, NormalizeError, UnreadLoss, normalize, normalize_status, to_date
 
 MODEL = os.environ.get("EXTRACTION_MODEL", "claude-opus-5-5")
 
@@ -111,6 +111,7 @@ class ClaudeResult:
     usage: dict
     warnings: list[str] = field(default_factory=list)
     document_types: dict[str, str] = field(default_factory=dict)  # filename -> what Claude says the document is
+    unread_losses: list[UnreadLoss] = field(default_factory=list)  # claims whose date couldn't be read (CR-226)
 
 
 class ExtractionError(RuntimeError):
@@ -251,17 +252,23 @@ def _parse(data: dict, model: str, usage) -> ClaudeResult:
         fields.append(FieldValue(item["path"], value, max(0.0, min(1.0, item["confidence"])), "claude",
                                  item["basis"], item["source_document"], item["snippet"]))
 
-    losses = []
+    losses, unread = [], []
     for item in data["loss_history"]:
         try:
-            losses.append(Loss(to_date(item["date"]), item["description"], item["incurred"], item["status"],
+            losses.append(Loss(to_date(item["date"], "date"), item["description"], item["incurred"], item["status"],
                                item["source_document"]))
         except NormalizeError as e:
-            warnings.append(f"Claude loss row: {e}")
+            # CR-226: say which claim, and keep it for the referral rules rather than lose it.
+            amount = f"${item['incurred']:,}" if isinstance(item["incurred"], int) else str(item["incurred"])
+            unread.append(UnreadLoss(item["date"], item["description"], amount, normalize_status(item["status"]),
+                                     item["source_document"]))
+            warnings.append(f"{item['source_document']}: loss row was not read ({item['description'] or 'no description'}, "
+                            f"{amount}): {e}")
 
     return ClaudeResult(
         fields=fields, losses=losses, notes=data["notes"], model=model,
         usage={"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens},
         warnings=warnings,
         document_types={d["filename"]: d["doc_type"] for d in data.get("document_types", [])},
+        unread_losses=unread,
     )

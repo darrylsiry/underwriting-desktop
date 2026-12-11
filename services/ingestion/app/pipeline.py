@@ -1,10 +1,11 @@
 """upload -> classify -> extract -> merge into one submission JSON with per-field confidence."""
 import threading
+from dataclasses import asdict
 from pathlib import PurePath
 
 from app import acord, claude
 from app.documents import Document, UnsupportedDocument, load
-from app.schema import REQUIRED_FOR_RATING, FieldValue, Loss, build_submission, scrubbed
+from app.schema import REQUIRED_FOR_RATING, FieldValue, Loss, UnreadLoss, build_submission, scrubbed
 
 
 DOC_TYPE_LABELS = {
@@ -57,9 +58,10 @@ def run(files: list[tuple[str, bytes]], classes: list[dict], use_claude: bool = 
 
     candidates: list[FieldValue] = []
     losses: list[Loss] = []
+    unread: list[UnreadLoss] = []  # CR-226: claim rows that couldn't go in the loss history, for the referral rules
     for doc in docs:
         if doc.read_from_form:
-            values, rows, w = acord.extract(doc)
+            values, rows, w, not_read = acord.extract(doc)
             values, off_list = _rateable_only(values, classes)
             warnings += off_list
             for fv in values:
@@ -71,12 +73,13 @@ def run(files: list[tuple[str, bytes]], classes: list[dict], use_claude: bool = 
             step("form", f"Read {len(values)} fields and {len(rows)} loss row(s) from {doc.filename}'s form fields")
             candidates += values
             losses += rows
+            unread += not_read
             warnings += w
             if not values and not rows:
                 warnings.append(f"{doc.filename}: no usable values could be read from its form fields")
 
     to_read = [d for d in docs if not d.read_from_form]
-    claude_info, notes = None, []
+    claude_info, notes, claude_error = None, [], None
     if to_read and use_claude and claude.enabled():
         if not classes:
             warnings.append("Rating service class list unavailable; Claude's class code is unchecked against rateable classes")
@@ -92,6 +95,7 @@ def run(files: list[tuple[str, bytes]], classes: list[dict], use_claude: bool = 
             rateable, off_list = _rateable_only(result.fields, classes)
             candidates += rateable
             losses += result.losses
+            unread += result.unread_losses
             notes, warnings = result.notes, warnings + result.warnings + off_list
             claude_info = {"model": result.model, "usage": result.usage}
             for d in to_read:
@@ -101,6 +105,8 @@ def run(files: list[tuple[str, bytes]], classes: list[dict], use_claude: bool = 
                 if (d.weak_type or d.doc_type in ("other", "application")) and result.document_types.get(d.filename) in DOC_TYPE_LABELS:
                     d.doc_type = result.document_types[d.filename]
         except claude.ExtractionError as e:
+            # CR-212: a result missing what only Claude could read isn't one to store; this says so in a field the caller can refuse on.
+            claude_error = str(e)
             warnings.append(f"{e}; {len(to_read)} document(s) were not read")
     elif to_read:
         reason = "turned off for this request" if not use_claude else "disabled (no ANTHROPIC_API_KEY)"
@@ -124,6 +130,8 @@ def run(files: list[tuple[str, bytes]], classes: list[dict], use_claude: bool = 
         "notes": notes,
         "warnings": warnings,
         "claude": claude_info,
+        "claude_error": claude_error,
+        "unread_losses": [asdict(u) for u in unread],
     })
 
 

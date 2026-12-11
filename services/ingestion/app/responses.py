@@ -21,6 +21,15 @@ class LossRow(BaseModel):
     status: str
 
 
+class UnreadLossRow(BaseModel):
+    """A claim row that couldn't go in the loss history, as written (CR-226)."""
+    date: str
+    description: str
+    incurred: str
+    status: str
+    source_document: str
+
+
 class Submission(BaseModel):
     applicant: dict[str, Value]
     producer: dict[str, Value]
@@ -72,3 +81,5 @@ class ExtractResponse(BaseModel):
     notes: list[str]
     warnings: list[str]
     claude: ClaudeInfo | None
+    claude_error: str | None  # set when the Claude call failed, so the documents only Claude reads went unread (CR-212)
+    unread_losses: list[UnreadLossRow]

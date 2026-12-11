@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import type { InboxFolder } from "@/lib/inbox-files";
 import { ServiceError, describeServiceError, errorDetailOf } from "@/lib/service-errors";
 import { ActivityPanel, appendEvent, type ActivityEvent } from "./activity-panel";
+import { readActivity } from "./inbox/read-activity";
 
 const KIND: Record<string, string> = {
   "application/pdf": "PDF",
@@ -38,24 +39,13 @@ export function InboxList({ items }: { items: InboxFolder[] }) {
       // UX-008: the status and the service's own words, turned into a sentence below.
       if (!res.ok) throw new ServiceError(res.status, errorDetailOf(await res.text()));
       if (!res.body) throw new ServiceError(502, null);
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (let r = await reader.read(); !r.done; r = await reader.read()) {
-        buffer += decoder.decode(r.value, { stream: true });
-        let newline: number;
-        while ((newline = buffer.indexOf("\n")) >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          if (!line) continue;
-          const event: ActivityEvent = JSON.parse(line);
-          setEvents((prev) => appendEvent(prev, event));
-          if (event.type === "stored" && event.id) {
-            const id = event.id;
-            setTimeout(() => { if (!controller.signal.aborted) router.push(`/submissions/${id}`); }, SHOW_DONE_FOR_MS);
-          }
+      await readActivity(res.body, (event) => {
+        setEvents((prev) => appendEvent(prev, event));
+        if (event.type === "stored" && event.id) {
+          const id = event.id;
+          setTimeout(() => { if (!controller.signal.aborted) router.push(`/submissions/${id}`); }, SHOW_DONE_FOR_MS);
         }
-      }
+      }, controller.signal);
     } catch (err) {
       if (!controller.signal.aborted) {
         setEvents((prev) => [...prev, { type: "error", t: prev.at(-1)?.t ?? 0, message: describeServiceError(err, "document reader") }]);   // UX-008
@@ -86,6 +76,8 @@ export function InboxList({ items }: { items: InboxFolder[] }) {
                   </span>
                 ))}
               </div>
+              {/* CR-211: what's in the folder but won't go to the document reader is named, not dropped in silence. */}
+              {item.skipped.length > 0 && <p className="mt-1 text-xs text-amber-700">Won&apos;t be sent: {item.skipped.join(", ")}</p>}
             </div>
             <span className="font-mono text-xs text-slate-500">{item.folder}</span>
             <button onClick={() => extract(item)} disabled={running}

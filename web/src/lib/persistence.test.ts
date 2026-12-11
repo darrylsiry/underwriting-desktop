@@ -49,7 +49,8 @@ const { bindQuote } = await import("./policies.ts");
 const { storePublished } = await import("./published-reports.ts");
 const { getQuote, issueQuote } = await import("./quotes.ts");
 const { startRenewal } = await import("./renewals.ts");
-const { acceptSubmission, confirmFields, dataFingerprint, getSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
+const { acceptSubmission, asShownInForm, confirmFields, dataFingerprint, getSubmission, receiveSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
+const { AlreadyPickedUp } = await import("./inbox-files.ts");
 const { driftText, liveQuoteDrift, quoteFormSubjectivities } = await import("./quote-drift.ts");
 const { todayIso } = await import("./time.ts");
 const { StaleWorksheetError, worksheetFingerprint } = await import("./worksheet.ts");
@@ -1387,4 +1388,62 @@ test("a renewal's case history holds the expiring policy's renewal events and it
   const next = await startRenewal("desktop", policy.id, ACTOR);
   const desktop = await loadTimeline(next.submissionId);
   assert.deepEqual(desktop.events.filter((e) => e.entityId === policy.id).map((e) => e.action), ["renewal.started"]);
+});
+
+// ---- the inbox and upload paths (CR-212, CR-229) and intake's single-line fields (CR-203) ----------------------
+
+const readFor = (name: string, over: Record<string, unknown> = {}) => ({
+  submission: { applicant: { name }, producer: {}, policy: {}, operations: {}, prior: {}, loss_history: [] },
+  fields: {}, conflicts: [], missing_for_rating: [], documents: [], notes: [], warnings: [], claude: null, claude_error: null, unread_losses: [], ...over,
+});
+
+test("an upload whose Claude read failed stores nothing and says so (CR-212)", options, async (t) => {
+  const name = `Half Read Roofing ${randomUUID().slice(0, 8)}`;
+  t.mock.method(globalThis, "fetch", async () => Response.json(readFor(name, { claude_error: "Claude API error 529: Overloaded" })));
+  await assert.rejects(receiveSubmission([new File(["Gross receipts $1M"], "email.txt")], ACTOR),
+    { message: "Claude couldn't read the documents (Claude API error 529: Overloaded). Nothing was saved; try again." });
+  assert.equal((await customerDb.query("SELECT 1 FROM submissions WHERE applicant_name = $1", [name])).rowCount, 0);
+});
+
+test("an upload Claude read, or that had no Claude to read it, is stored as before (CR-212)", options, async (t) => {
+  const name = `Whole Read Roofing ${randomUUID().slice(0, 8)}`;
+  t.mock.method(globalThis, "fetch", async () => Response.json(readFor(name)));
+  const id = await receiveSubmission([new File(["Gross receipts $1M"], "email.txt")], ACTOR);
+  assert.equal((await getSubmission(id))!.applicant_name, name);
+});
+
+test("a second store of one inbox folder is refused as already picked up (CR-229)", options, async () => {
+  const folder = `20261030-1432-race-${randomUUID().slice(0, 8)}`;
+  const ex = readFor("Race Roofing") as unknown as Extraction;
+  await storeSubmission([], ex, ACTOR, folder);
+  await assert.rejects(storeSubmission([], ex, "underwriter2", folder), (err: unknown) =>
+    err instanceof AlreadyPickedUp && (err as Error).message === `${folder} was already picked up from the inbox`);
+});
+
+test("a line break in a single-line field shows on one line, and isn't a correction until it is changed (CR-203)", options, async () => {
+  const sub = await newSubmission({ accept: false });
+  await customerDb.query(`UPDATE submissions SET data = jsonb_set(data, '{applicant,street}', to_jsonb($2::text)) WHERE id = $1`, [sub.id, "123 Main St\nSuite 4"]);
+  const stored = (await getSubmission(sub.id))!;
+  assert.equal(asShownInForm("applicant.street", stored.data.applicant.street), "123 Main St, Suite 4");
+  assert.equal(asShownInForm("operations.description", "Line one\nLine two"), "Line one\nLine two", "the description is a multi-line box");
+
+  assert.equal(await saveReview(sub.id, { "applicant.street": "123 Main St, Suite 4" }, ACTOR, dataFingerprint(stored.data)), 0);
+  assert.equal((await getSubmission(sub.id))!.corrected_fields.includes("applicant.street"), false);
+  assert.equal(await saveReview(sub.id, { "applicant.street": "456 Oak Ave" }, ACTOR, dataFingerprint(stored.data)), 1);
+  assert.equal((await getSubmission(sub.id))!.data.applicant.street, "456 Oak Ave");
+});
+
+test("a loss row ingestion couldn't read refers, and the quote waits until it is cleared (CR-226)", options, async () => {
+  const sub = await newSubmission({ accept: false });
+  await customerDb.query("UPDATE submissions SET extraction = jsonb_set(extraction, '{unread_losses}', $2::jsonb) WHERE id = $1",
+    [sub.id, JSON.stringify([{ date: "", description: "Scaffold fall", incurred: "$150,000", status: "Open", source_document: "app.pdf" }])]);
+  await acceptSubmission(sub.id, ACTOR);
+  const accepted = (await getSubmission(sub.id))!;
+  const ws = await openWorksheet(accepted, ACTOR);
+  await saveAndRate(accepted, formOf(ws.rating_inputs), ACTOR);
+  const flag = flagsFor(accepted, (await getWorksheet(sub.id))!).find((f) => f.code === "LOSS_ROW_NOT_READ");
+  assert.equal(flag?.severity, "refer");
+  await assert.rejects(issueQuote(accepted, period(), ACTOR), /Clear open referrals first: Loss row not read/);
+  await clearReferral(accepted, "LOSS_ROW_NOT_READ", "Added on intake after checking the date with the broker", ACTOR);
+  assert.equal((await issueQuote(accepted, period(), ACTOR)).version, 1);
 });

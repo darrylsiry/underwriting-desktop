@@ -138,3 +138,13 @@ test("a temp folder left by a stopped process is cleared once it's old, not whil
   assert.ok(left.includes(path.basename(fresh)));
   assert.equal(readInbox(dir).length, 1, "neither is listed; only the new submission is");
 });
+
+test("top-ups at different minutes never write a second folder for one company (CR-227)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "inbox-gen-"));
+  for (let minute = 0; minute < 20; minute++) {
+    await generateInboxSubmissions(dir, 10, new Date(NOW.getTime() + minute * 60_000));
+  }
+  const slugs = readInbox(dir).map((f) => f.folder.replace(/^\d{8}-\d{4}-/, ""));
+  assert.equal(slugs.length, 200);
+  assert.deepEqual(slugs.filter((s, i) => slugs.indexOf(s) !== i), [], "every company once");
+});
