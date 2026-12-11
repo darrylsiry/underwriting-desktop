@@ -21,10 +21,10 @@ const INSTRUCTIONS =
 const FILTER_PROPS = {
   period: {
     type: "string", enum: [...PERIOD_PRESETS],
-    description: `Posting-date preset (${GL_TIME_ZONE}): ${PERIOD_PRESETS.map((p) => `${p} = ${PRESET_LABEL[p]}`).join(", ")}. Default this_month. Use custom (or just from/to) for an explicit range.`,
+    description: `Posting-date preset (${GL_TIME_ZONE}): ${PERIOD_PRESETS.map((p) => `${p} = ${PRESET_LABEL[p]}`).join(", ")}. Default this_month. Use custom (or just from/to) for an explicit range; custom needs from, to or both.`,
   },
-  from: { type: "string", format: "date", description: "First posting date of a custom range, inclusive, YYYY-MM-DD" },
-  to: { type: "string", format: "date", description: "Last posting date of a custom range, inclusive, YYYY-MM-DD" },
+  from: { type: "string", format: "date", description: "First posting date of a custom range, inclusive, YYYY-MM-DD; an error with any other period" },
+  to: { type: "string", format: "date", description: "Last posting date of a custom range, inclusive, YYYY-MM-DD; an error with any other period" },
   type: { type: "string", enum: Object.keys(TRANSACTION_LABEL), description: `Only journals of one transaction type: ${Object.entries(TRANSACTION_LABEL).map(([k, v]) => `${k} = ${v}`).join(", ")}` },
 };
 const BATCH_PROP = { batch: { type: "string", description: "Only the lines stamped with this GL export batch (GLX-YYYYMMDD-NNN), whatever their posting date" } };

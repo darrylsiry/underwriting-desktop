@@ -60,3 +60,19 @@ test("the docs page's error list holds every status the document declares, each 
   assert.deepEqual(errors.map((e) => e.status), ["400", "401", "403", "404", "409"]);
   for (const e of errors) assert.notEqual(e.meaning, "", `status ${e.status} needs a meaning`);
 });
+
+test("the filter's docs say custom needs a date and a preset refuses from and to; a push that stamped nothing links to no batch (CR-199, CR-244, CR-202)", () => {
+  const doc = glOpenApi("https://x.test") as unknown as {
+    paths: Record<string, { get?: { parameters: { name: string; description: string }[] } }>;
+    components: { schemas: { Push: { properties: Record<string, { type: unknown; description?: string }> } } };
+  };
+  const param = (n: string) => doc.paths["/api/gl/postings"].get!.parameters.find((p) => p.name === n)!.description;
+  assert.match(param("period"), /`custom` needs `from`, `to` or both/);
+  for (const n of ["from", "to"]) {
+    assert.doesNotMatch(param(n), /Ignored/, n);
+    assert.match(param(n), /Refused with a preset other than `custom`/, n);
+  }
+  const push = doc.components.schemas.Push.properties;
+  assert.deepEqual(push.accounting_url.type, ["string", "null"]);
+  assert.deepEqual(push.batch_url.type, ["string", "null"]);
+});

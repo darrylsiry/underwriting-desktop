@@ -45,7 +45,8 @@ export function validateArgs(schema: ToolDef["inputSchema"], args: unknown): str
   const errors: string[] = [];
   for (const key of schema.required ?? []) if (!(key in a) || a[key] === "" || a[key] === null) errors.push(`${key} is required`);
   for (const [key, value] of Object.entries(a)) {
-    const prop = schema.properties[key] as { type?: string; enum?: unknown[] } | undefined;
+    // CR-261: own names only; a plain lookup also finds inherited ones such as constructor and toString (as CR-107 did for the ledger query).
+    const prop = Object.hasOwn(schema.properties, key) ? (schema.properties[key] as { type?: string; enum?: unknown[] }) : undefined;
     if (!prop) { if (schema.additionalProperties === false) errors.push(`unknown argument ${key}`); continue; }
     if (value === undefined || value === null) continue;
     if (prop.type === "string" && typeof value !== "string") errors.push(`${key} must be a string`);

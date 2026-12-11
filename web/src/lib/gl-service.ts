@@ -134,7 +134,8 @@ export async function pushDocument(q: LedgerQuery, format: ExportFormat, ctx: Gl
         : r.fresh === 0 ? "Every line in the file had been pushed in an earlier batch; the file shows which." : `${r.fresh} of ${r.lines} lines were pushed for the first time in this batch; the rest show their earlier batch.`,
       file_url: `${ctx.origin}/api/gl/postings?${ledgerFileQuery(q, format)}`,
       batch_url: r.fresh ? `${ctx.origin}/api/gl/postings?batch=${r.batch}&format=${format}` : null,
-      accounting_url: `${ctx.origin}/accounting?batch=${r.batch}`,
+      // CR-202: a batch that stamped nothing holds no lines, so there is no page of them to link to.
+      accounting_url: r.fresh ? `${ctx.origin}/accounting?batch=${r.batch}` : null,
       audit_url: `${ctx.origin}/audit?entityType=ledger&q=${r.batch}`,
     },
   };

@@ -1,6 +1,7 @@
 // A minimal .xlsx writer with no dependencies: one sheet, a bold header row, numbers stored as
-// numbers with a #,##0.00 format, everything else as inline strings. An .xlsx is a zip of XML
-// parts; entries are stored uncompressed, which Excel accepts. Pure module for node:test.
+// numbers with a #,##0.00 format (or a whole-number format in the columns that ask for one),
+// everything else as inline strings. An .xlsx is a zip of XML parts; entries are stored
+// uncompressed, which Excel accepts. Pure module for node:test.
 
 export type XlsxCell = string | number | null | undefined;
 
@@ -15,16 +16,18 @@ function colName(i: number): string {   // 0 -> A, 25 -> Z, 26 -> AA
   return s;
 }
 
-function sheetXml(header: string[], rows: XlsxCell[][], widths: number[]): string {
+function sheetXml(header: string[], rows: XlsxCell[][], widths: number[], integerColumns: number[]): string {
   const cols = widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("");
-  const row = (values: XlsxCell[], r: number, style: (v: XlsxCell) => number) =>
+  const row = (values: XlsxCell[], r: number, style: (v: XlsxCell, c: number) => number) =>
     `<row r="${r}">` + values.map((v, c) => {
       const ref = `${colName(c)}${r}`;
       if (v === null || v === undefined || v === "") return "";
-      if (typeof v === "number") return `<c r="${ref}" s="${style(v)}"><v>${v}</v></c>`;
-      return `<c r="${ref}" t="inlineStr" s="${style(v)}"><is><t xml:space="preserve">${XML(String(v))}</t></is></c>`;
+      if (typeof v === "number") return `<c r="${ref}" s="${style(v, c)}"><v>${v}</v></c>`;
+      return `<c r="${ref}" t="inlineStr" s="${style(v, c)}"><is><t xml:space="preserve">${XML(String(v))}</t></is></c>`;
     }).join("") + "</row>";
-  const body = [row(header, 1, () => 1), ...rows.map((r, i) => row(r, i + 2, (v) => (typeof v === "number" ? 2 : 0)))].join("");
+  // CR-197: money takes #,##0.00 (style 2); a whole-number column such as a line number takes 0 (style 3), not 1.00.
+  const dataStyle = (v: XlsxCell, c: number) => (typeof v !== "number" ? 0 : integerColumns.includes(c) ? 3 : 2);
+  const body = [row(header, 1, () => 1), ...rows.map((r, i) => row(r, i + 2, dataStyle))].join("");
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
     + `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">`
     + `<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>`
@@ -38,12 +41,13 @@ const STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
   + `<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>`
   + `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>`
   + `<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`
-  + `<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`
+  + `<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>`
   + `<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>`
-  + `<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>`
+  + `<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`
+  + `<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>`
   + `<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
 
-function parts(sheetName: string, header: string[], rows: XlsxCell[][], widths: number[]): [string, string][] {
+function parts(sheetName: string, header: string[], rows: XlsxCell[][], widths: number[], integerColumns: number[]): [string, string][] {
   return [
     ["[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`
       + `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">`
@@ -63,7 +67,7 @@ function parts(sheetName: string, header: string[], rows: XlsxCell[][], widths: 
       + `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>`
       + `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
     ["xl/styles.xml", STYLES],
-    ["xl/worksheets/sheet1.xml", sheetXml(header, rows, widths)],
+    ["xl/worksheets/sheet1.xml", sheetXml(header, rows, widths, integerColumns)],
   ];
 }
 
@@ -123,8 +127,11 @@ export function zipStored(files: [string, Uint8Array][], now = new Date()): Uint
   return out;
 }
 
-/** Build a one-sheet workbook. `widths` are column widths in characters (defaults to 14). */
-export function toXlsx(sheetName: string, header: string[], rows: XlsxCell[][], widths: number[] = header.map(() => 14), now = new Date()): Uint8Array {
+/**
+ * Build a one-sheet workbook. `widths` are column widths in characters (defaults to 14). Numbers
+ * show as money (#,##0.00) except in `integerColumns` (zero-based), which show as whole numbers (CR-197).
+ */
+export function toXlsx(sheetName: string, header: string[], rows: XlsxCell[][], widths: number[] = header.map(() => 14), now = new Date(), integerColumns: number[] = []): Uint8Array {
   const enc = new TextEncoder();
-  return zipStored(parts(sheetName, header, rows, widths).map(([name, xml]) => [name, enc.encode(xml)]), now);
+  return zipStored(parts(sheetName, header, rows, widths, integerColumns).map(([name, xml]) => [name, enc.encode(xml)]), now);
 }

@@ -39,10 +39,10 @@ const json = (schema: unknown, example?: unknown): Record<string, MediaType> => 
 const errorResponse = (description: string): ResponseDef => ({ description, content: json(ref("Error")) });
 
 const FILTER_PARAMS: Parameter[] = [
-  { name: "period", in: "query", description: `Posting-date preset, resolved in ${GL_TIME_ZONE}: ${presetList}. Default \`this_month\` (\`all\` when \`batch\` is given). Use \`custom\`, or just \`from\`/\`to\`, for an explicit range.`,
+  { name: "period", in: "query", description: `Posting-date preset, resolved in ${GL_TIME_ZONE}: ${presetList}. Default \`this_month\` (\`all\` when \`batch\` is given). Use \`custom\`, or just \`from\`/\`to\`, for an explicit range: \`custom\` needs \`from\`, \`to\` or both, and is refused with neither.`,
     schema: { type: "string", enum: PERIOD_PRESETS, default: "this_month" } },
-  { name: "from", in: "query", description: "First posting date (inclusive, YYYY-MM-DD) of a custom range. Ignored with a preset other than `custom`.", schema: { type: "string", format: "date", example: "2026-10-01" } },
-  { name: "to", in: "query", description: "Last posting date (inclusive, YYYY-MM-DD) of a custom range.", schema: { type: "string", format: "date", example: "2026-10-31" } },
+  { name: "from", in: "query", description: "First posting date (inclusive, YYYY-MM-DD) of a custom range. Open-ended when left out. Refused with a preset other than `custom`.", schema: { type: "string", format: "date", example: "2026-10-01" } },
+  { name: "to", in: "query", description: "Last posting date (inclusive, YYYY-MM-DD) of a custom range. Open-ended when left out. Refused with a preset other than `custom`.", schema: { type: "string", format: "date", example: "2026-10-31" } },
   { name: "type", in: "query", description: `Only journals of one transaction type: ${typeList}.`, schema: { type: "string", enum: Object.keys(TRANSACTION_LABEL) } },
   { name: "batch", in: "query", description: "Only the lines stamped with this GL export batch (`GLX-YYYYMMDD-NNN`), whatever their posting date.", schema: { type: "string", pattern: "^[A-Za-z0-9-]{1,40}$", example: "GLX-20261030-001" } },
 ];
@@ -109,7 +109,9 @@ const SCHEMAS: Record<string, unknown> = {
   Push: { type: "object", properties: { batch: { type: "string", example: "GLX-20261030-004" }, format: { type: "string", enum: EXPORT_FORMATS }, filename: { type: "string" },
     pushed_at: { type: "string", format: "date-time" }, pushed_by: { type: "string" }, filter: ref("Filter"), lines: { type: "integer" }, journals: { type: "integer" },
     newly_stamped_lines: { type: "integer", description: "Lines pushed for the first time in this batch; the others keep their earlier batch" }, note: { type: "string" },
-    file_url: { type: "string", format: "uri" }, batch_url: { type: ["string", "null"], format: "uri" }, accounting_url: { type: "string", format: "uri" }, audit_url: { type: "string", format: "uri" } } },
+    file_url: { type: "string", format: "uri" },
+    batch_url: { type: ["string", "null"], format: "uri", description: "The lines this batch stamped; null when it stamped none" },
+    accounting_url: { type: ["string", "null"], format: "uri", description: "The batch on the Accounting page; null when it stamped no lines" }, audit_url: { type: "string", format: "uri" } } },
   PushResult: { type: "object", properties: { push: ref("Push"), ledger: ref("LedgerDocument") } },
   ApiIndex: { type: "object", properties: { name: { type: "string" }, version: { type: "string" }, authenticated_as: { type: "string" }, authentication: { type: "string" },
     documentation: { type: "string", format: "uri" }, openapi: { type: "string", format: "uri" },

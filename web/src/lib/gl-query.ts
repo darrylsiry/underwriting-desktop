@@ -19,7 +19,8 @@ export type ParsedQuery = { query: LedgerQuery; errors: string[] };
 /**
  * Validate and resolve. Unknown or malformed values are reported in `errors` and replaced by the
  * default, so callers can either reject (API) or fall back (page). `from`/`to` without a period
- * mean a custom range.
+ * mean a custom range; with a preset other than `custom` they are an error (CR-199), and so is
+ * `custom` with neither (CR-244).
  */
 export function parseLedgerQuery(p: Record<string, string | undefined | null>, today: string, defaultPeriod: PeriodPreset = "this_month"): ParsedQuery {
   const errors: string[] = [];
@@ -27,8 +28,11 @@ export function parseLedgerQuery(p: Record<string, string | undefined | null>, t
 
   let period: PeriodPreset = defaultPeriod;
   if (get("period")) {
-    if ((PERIOD_PRESETS as readonly string[]).includes(get("period"))) period = get("period") as PeriodPreset;
-    else errors.push(`period must be one of ${PERIOD_PRESETS.join(", ")}`);
+    if ((PERIOD_PRESETS as readonly string[]).includes(get("period"))) {
+      period = get("period") as PeriodPreset;
+      // CR-199: the preset would win and the dates be dropped unseen, so a push could stamp lines nobody asked for.
+      if (period !== "custom" && (get("from") || get("to"))) errors.push(`from and to only go with period custom; ${period} sets its own dates`);
+    } else errors.push(`period must be one of ${PERIOD_PRESETS.join(", ")}`);
   } else if (get("from") || get("to")) {
     period = "custom";
   }
@@ -39,6 +43,11 @@ export function parseLedgerQuery(p: Record<string, string | undefined | null>, t
     else errors.push(`${k} must be a date formatted YYYY-MM-DD`);
   }
   if (custom.from && custom.to && custom.from > custom.to) errors.push("from must not be after to");
+  // CR-244: a custom range with no usable date has no limits, so it would mean every line ever booked, not a narrow range.
+  if (period === "custom" && !custom.from && !custom.to) {
+    if (!get("from") && !get("to")) errors.push("a custom period needs from, to or both");
+    period = defaultPeriod;
+  }
 
   let type: TransactionType | "" = "";
   if (get("type")) {
@@ -56,6 +65,15 @@ export function parseLedgerQuery(p: Record<string, string | undefined | null>, t
 
   const range = presetRange(period, today, custom);
   return { query: { period, from: range.from, to: range.to, type, batch: /^[A-Za-z0-9-]{1,40}$/.test(batch) ? batch : "", format }, errors };
+}
+
+/**
+ * The Accounting page's push form: the dates the page resolved and showed, not the preset's name, so
+ * a page left open past midnight at month end still pushes the month it showed (CR-223). With no
+ * dates it says `all`, since `custom` without a date is refused (CR-244).
+ */
+export function pushFormFields(q: Pick<LedgerQuery, "from" | "to" | "type" | "batch">): Record<"period" | "from" | "to" | "type" | "batch", string> {
+  return { period: q.from || q.to ? "custom" : "all", from: q.from ?? "", to: q.to ?? "", type: q.type, batch: q.batch };
 }
 
 /** A push that found no lines to send: no batch is opened and nothing is audited (CR-119). */

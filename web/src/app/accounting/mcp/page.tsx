@@ -5,7 +5,7 @@ import { Card, Code, Crumbs, Json, Pill, btn, btnPrimary } from "@/components/do
 import { loadUsers } from "@/lib/basic-auth";
 import { glMcpServer } from "@/lib/gl-mcp";
 import { requestOrigin } from "@/lib/http";
-import { listPostings } from "@/lib/ledger";
+import { firstJournalNo } from "@/lib/ledger";
 import { currentUser } from "@/lib/user";
 import { McpConsole } from "./mcp-console";
 
@@ -21,7 +21,7 @@ export default async function McpDocsPage() {
   const gated = loadUsers(process.env).size > 0;
   const d = glMcpServer().describe();
   const endpoint = `${origin}/api/mcp`;
-  const firstJournal = (await listPostings({ from: null, to: null, type: "", batch: "" }))[0]?.journal_no ?? "JE-000001";
+  const firstJournal = (await firstJournalNo()) ?? "JE-000001";   // CR-215: one row, not the ledger
   const curlAuth = gated ? "-u underwriter1 " : "";
   const headerFlag = gated ? ` \\\n  --header "Authorization: Basic $(printf 'underwriter1:PASSWORD' | base64)"` : "";
   const rpcExample = (body: unknown) => `curl ${curlAuth}-X POST "${endpoint}" \\\n  -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \\\n  -d '${JSON.stringify(body)}'`;

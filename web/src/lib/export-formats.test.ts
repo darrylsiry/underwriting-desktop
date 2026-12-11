@@ -67,3 +67,10 @@ test("xlsx has the parts Excel needs, numbers as numbers and strings escaped", (
   assert.match(text, /<c r="A1" t="inlineStr" s="1">/);
   assert.match(text, /<sheet name="Sub-ledger" sheetId="1" r:id="rId1"\/>/);
 });
+
+test("whole-number columns such as the line number carry an integer style; money keeps two decimals (CR-197)", () => {
+  const text = new TextDecoder().decode(toXlsx("Sub-ledger", ["Journal", "Line", "Debit"], [["JE-000001", 1, 38863]], [11, 5, 12], new Date(), [1]));
+  assert.match(text, /<c r="B2" s="3"><v>1<\/v><\/c>/, "the line number is a whole number");
+  assert.match(text, /<c r="C2" s="2"><v>38863<\/v><\/c>/, "the debit is money");
+  assert.match(text, /<cellXfs count="4">.*<xf numFmtId="1" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"\/><\/cellXfs>/, "style 3 is the built-in whole-number format");
+});

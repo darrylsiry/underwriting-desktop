@@ -7,7 +7,7 @@ import { GL_TIME_ZONE, PERIOD_PRESETS, PRESET_LABEL, TRANSACTION_LABEL, glDate, 
 import { errorStatuses, glOpenApi, type Operation, type Parameter } from "@/lib/gl-openapi";
 import { periodsDocument } from "@/lib/gl-service";
 import { requestOrigin } from "@/lib/http";
-import { listPostings } from "@/lib/ledger";
+import { firstJournalNo } from "@/lib/ledger";
 import { currentUser } from "@/lib/user";
 
 export const metadata: Metadata = { title: "Accounting API" };
@@ -26,7 +26,7 @@ export default async function GlApiDocsPage() {
   const gated = loadUsers(process.env).size > 0;
   const spec = glOpenApi(origin);
   const today = glDate(new Date());
-  const [sample, firstJournal] = await Promise.all([periodsDocument({ actor, origin }), listPostings({ from: null, to: null, type: "", batch: "" }).then((r) => r[0]?.journal_no ?? "JE-000001")]);
+  const [sample, firstJournal] = await Promise.all([periodsDocument({ actor, origin }), firstJournalNo().then((n) => n ?? "JE-000001")]);   // CR-215: one row, not the ledger
   const tryHref = (path: string, op: Operation) => {
     const p = path.replace("{journal_no}", firstJournal);
     return op["x-try"] ? `${p}?${op["x-try"]}` : p;
@@ -91,7 +91,7 @@ export default async function GlApiDocsPage() {
             <tbody>
               {PERIOD_PRESETS.map((p) => { const r = presetRange(p, today); return (
                 <tr key={p} className="border-t border-slate-100"><td className="py-1 pr-3 font-mono">{p}</td><td className="py-1 pr-3">{PRESET_LABEL[p]}</td>
-                  <td className="py-1 font-mono text-slate-600">{p === "custom" ? "from … to (either may be open)" : p === "all" ? "no limit" : `${r.from} to ${r.to}`}</td></tr>
+                  <td className="py-1 font-mono text-slate-600">{p === "custom" ? "from … to (one may be open, not both)" : p === "all" ? "no limit" : `${r.from} to ${r.to}`}</td></tr>
               ); })}
             </tbody>
           </table>

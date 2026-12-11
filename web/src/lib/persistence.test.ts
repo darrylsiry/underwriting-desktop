@@ -54,6 +54,11 @@ const { driftText, liveQuoteDrift, quoteFormSubjectivities } = await import("./q
 const { todayIso } = await import("./time.ts");
 const { StaleWorksheetError, worksheetFingerprint } = await import("./worksheet.ts");
 const { activeRateVersion, clearReferral, flagsFor, getWorksheet, openWorksheet, readiness, saveAndRate } = await import("./worksheets.ts");
+const { firstJournalNo, listPostings } = await import("./ledger.ts");
+const { pushDocument } = await import("./gl-service.ts");
+const { glMcpServer } = await import("./gl-mcp.ts");
+const { parseLedgerQuery } = await import("./gl-query.ts");
+const { glDate } = await import("./gl-journal.ts");
 
 const ACTOR = "underwriter1";
 const realFetch = globalThis.fetch;
@@ -1074,4 +1079,66 @@ test("the desk, the Audit page and the one-action view read the audit trail by i
     await client.query("ROLLBACK");
     client.release();
   }
+});
+
+// ---- GL export, API and MCP (CR-197, CR-202, CR-215, CR-237, CR-244, CR-261) ----------------------------------------
+
+
+const GL_CTX = { actor: ACTOR, origin: "https://uw.test" };
+const glBatches = async () => (await policyDb.query<{ n: number }>("SELECT count(*)::int AS n FROM audit_events WHERE action = 'gl.exported'")).rows[0].n;
+
+test("a push that stamps nothing links to no batch, and the Excel file's line numbers are whole numbers (CR-202, CR-197)", options, async () => {
+  await bindQuote((await issueQuote(await ratedSubmission(), period(), ACTOR)).id, new Set(), ACTOR);
+  const { query } = parseLedgerQuery({ period: "all" }, glDate(new Date()));
+  const first = await pushDocument(query, "xlsx", GL_CTX);
+  assert.ok(first.document.newly_stamped_lines > 0);
+  assert.equal(first.document.accounting_url, `https://uw.test/accounting?batch=${first.document.batch}`);
+  const sheet = new TextDecoder().decode(first.file.body);
+  assert.ok(/<c r="B2" s="3"><v>1<\/v><\/c>/.test(sheet), "line 1 is a whole number");
+  assert.ok(/<c r="I2" s="2"><v>[\d.]+<\/v><\/c>/.test(sheet), "the debit is money");
+
+  const again = await pushDocument(query, "json", GL_CTX);
+  assert.equal(again.document.newly_stamped_lines, 0);
+  assert.equal(again.document.batch_url, null);
+  assert.equal(again.document.accounting_url, null, "no link to a batch that holds no lines");
+});
+
+test("the docs pages' example journal is one row, the first the ledger lists (CR-215)", options, async (t) => {
+  const all = await listPostings({ from: null, to: null, type: "", batch: "" });
+  assert.ok(all.length);
+  const query = t.mock.method(policyDb, "query");
+  assert.equal(await firstJournalNo(), all[0].journal_no);
+  assert.match(String(query.mock.calls[0].arguments[0]), /LIMIT 1/);
+});
+
+test("a journal number past six digits grows instead of being cut (CR-237)", options, async () => {
+  const quote = await issueQuote(await ratedSubmission(), period(), ACTOR);
+  const seq = (await policyDb.query<{ last_value: string; is_called: boolean }>("SELECT last_value::text, is_called FROM gl_journal_seq")).rows[0];
+  await policyDb.query("SELECT setval('gl_journal_seq', 999999)");
+  try {
+    const policy = await bindQuote(quote.id, new Set(), ACTOR);
+    const { rows } = await policyDb.query<{ journal_no: string }>("SELECT DISTINCT journal_no FROM gl_postings WHERE policy_id = $1", [policy.id]);
+    assert.deepEqual(rows.map((r) => r.journal_no), ["JE-1000000"]);
+  } finally {
+    await policyDb.query("SELECT setval('gl_journal_seq', $1::bigint, $2)", [seq.last_value, seq.is_called]);
+  }
+});
+
+test("gl_push with a custom period and no dates is refused and opens no batch; gl_summary refuses inherited names (CR-244, CR-261)", options, async () => {
+  await bindQuote((await issueQuote(await ratedSubmission(), period(), ACTOR)).id, new Set(), ACTOR);
+  const server = glMcpServer();
+  const ctx = { ...GL_CTX, today: glDate(new Date()) };
+  const callTool = async (name: string, args: unknown) =>
+    (await server.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }, ctx))!.result as { isError?: boolean; content: { text: string }[] };
+  const before = await glBatches();
+  const push = await callTool("gl_push", { period: "custom" });
+  assert.equal(push.isError, true);
+  assert.match(push.content[0].text, /a custom period needs from, to or both/);
+  assert.equal(await glBatches(), before, "no batch was opened");
+  const unpushed = await listPostings({ from: null, to: null, type: "", batch: "" });
+  assert.ok(unpushed.some((r) => !r.export_batch), "the new lines are still unpushed");
+
+  const summary = await callTool("gl_summary", { constructor: "x" });
+  assert.equal(summary.isError, true);
+  assert.match(summary.content[0].text, /unknown argument constructor/);
 });

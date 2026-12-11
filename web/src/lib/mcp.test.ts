@@ -118,3 +118,12 @@ test("streamable HTTP: GET describes the server unless an SSE stream is wanted; 
   assert.equal((await http("POST", { jsonrpc: "2.0", id: 1, method: "ping" }, { origin: "https://evil.example" })).status, 403);
   assert.equal((await http("POST", { jsonrpc: "2.0", id: 1, method: "ping" }, { origin: "https://example.test" })).status, 200);
 });
+
+test("inherited names are unknown arguments, not declared ones (CR-261)", async () => {
+  const closed = { type: "object" as const, properties: {}, additionalProperties: false };
+  assert.deepEqual(validateArgs(closed, { constructor: "x", toString: "y" }), ["unknown argument constructor", "unknown argument toString"]);
+  assert.deepEqual(validateArgs(closed, JSON.parse('{"__proto__": "x"}')), ["unknown argument __proto__"]);
+  const r = (await call("tools/call", { name: "gl_periods", arguments: { constructor: "x" } }))!.result as { isError?: boolean; content: { text: string }[] };
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /unknown argument constructor/);
+});

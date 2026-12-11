@@ -7,25 +7,26 @@ import { ConfirmingForm } from "@/components/confirm-form";
 import { SubmitButton } from "@/components/submit-button";
 import { Section, when, whenDate } from "@/components/ui";
 import {
-  EXPORT_FORMATS, GL_TIME_ZONE, PERIOD_PRESETS, PRESET_LABEL, TRANSACTION_LABEL, glDate, periodLabel, type ExportFormat, type TransactionType,
+  EXPORT_FORMATS, GL_TIME_ZONE, PRESET_LABEL, TRANSACTION_LABEL, glDate, periodLabel, type ExportFormat, type TransactionType,
 } from "@/lib/gl-journal";
-import { ledgerFileQuery, parseLedgerQuery } from "@/lib/gl-query";
+import { ledgerFileQuery, parseLedgerQuery, pushFormFields } from "@/lib/gl-query";
 import { ledgerFilter } from "@/lib/gl-service";
 import { byPeriod, ledgerTotals, listPostings, type Journal } from "@/lib/ledger";
 import { firstParams, type RawParams } from "@/lib/http";
-import { iso, isIsoDate } from "@/lib/time";
+import { iso } from "@/lib/time";
 import { pushToGlAction } from "./actions";
+import { PeriodFields } from "./period-fields";
 
 export const dynamic = "force-dynamic";
 
 type Params = { period?: string; from?: string; to?: string; type?: string; batch?: string; msg?: string; error?: string; pushed?: string; pushed_batch?: string; format?: string };
 
-/** The filter by the same rules as the API and the push (CR-086): bare from/to are a custom range. A bad value falls back rather than failing the page. */
-const pageQuery = (p: Params) => parseLedgerQuery(p, glDate(new Date()), p.batch ? "all" : "this_month").query;
+/** The filter by the same rules as the API and the push (CR-086): bare from/to are a custom range. A bad value falls back rather than failing the page, and the page says so (CR-244). */
+const pageQuery = (p: Params) => parseLedgerQuery(p, glDate(new Date()), p.batch ? "all" : "this_month");
 
 // UX-010: the tab names the month being looked at.
 export async function generateMetadata({ searchParams }: { searchParams: Promise<RawParams<Params>> }): Promise<Metadata> {
-  const q = pageQuery(firstParams<Params>(await searchParams));
+  const q = pageQuery(firstParams<Params>(await searchParams)).query;
   const month = q.from && q.to && q.from.slice(0, 7) === q.to.slice(0, 7) ? periodLabel(q.from.slice(0, 7)) : PRESET_LABEL[q.period];
   return { title: `Accounting · ${q.batch ? `batch ${q.batch}` : month}` };
 }
@@ -37,7 +38,7 @@ const TYPES = Object.keys(TRANSACTION_LABEL) as TransactionType[];
 /** Accounting: the premium sub-ledger by accounting month, and the push to the general ledger. */
 export default async function AccountingPage({ searchParams }: { searchParams: Promise<RawParams<Params>> }) {
   const p = firstParams<Params>(await searchParams);
-  const query = pageQuery(p);
+  const { query, errors } = pageQuery(p);
   const preset = query.period;
   const today = glDate(new Date());
   const range = { from: query.from, to: query.to };
@@ -74,6 +75,12 @@ export default async function AccountingPage({ searchParams }: { searchParams: P
       </div>
 
       <Flash msg={p.msg} error={p.error} />{/* UX-091: shown once, like every other page's result */}
+      {/* CR-244, CR-199: a filter the page couldn't use (a custom range with no dates, dates with another period) says what it shows instead. */}
+      {errors.length > 0 && (
+        <p className="mt-4 rounded bg-amber-50 px-3 py-2 text-sm text-amber-800" role="status">
+          The filter was adjusted: {errors.join("; ")}. Showing posting dates {rangeText}.
+        </p>
+      )}
       {/* UX-022: the push just made, confirmed on the page; the file follows on its own. */}
       {justPushed !== null && (
         <p className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800" role="status">
@@ -94,17 +101,8 @@ export default async function AccountingPage({ searchParams }: { searchParams: P
 
       <form className="mt-6 flex flex-wrap items-end gap-3 rounded-lg border border-slate-200 bg-white p-4 text-sm shadow-sm">
         {filter.batch && <input type="hidden" name="batch" value={filter.batch} />}
-        <label className="flex flex-col gap-1 text-xs text-slate-500">Period
-          <select name="period" defaultValue={preset} className="rounded border border-slate-300 px-2 py-1 text-sm text-slate-900">
-            {PERIOD_PRESETS.map((k) => <option key={k} value={k}>{PRESET_LABEL[k]}</option>)}
-          </select>
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-slate-500">From (custom)
-          <input type="date" name="from" defaultValue={isIsoDate(p.from) ? p.from : ""} className="rounded border border-slate-300 px-2 py-1 text-sm text-slate-900" />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-slate-500">To (custom)
-          <input type="date" name="to" defaultValue={isIsoDate(p.to) ? p.to : ""} className="rounded border border-slate-300 px-2 py-1 text-sm text-slate-900" />
-        </label>
+        {/* CR-199: the dates show only for a custom range; typing one switches the period to it. Keyed so a link to another filter starts fresh. */}
+        <PeriodFields key={`${preset}|${range.from}|${range.to}`} preset={preset} from={preset === "custom" ? range.from ?? "" : ""} to={preset === "custom" ? range.to ?? "" : ""} />
         <label className="flex flex-col gap-1 text-xs text-slate-500">Transaction type
           <select name="type" defaultValue={filter.type} className="rounded border border-slate-300 px-2 py-1 text-sm text-slate-900">
             <option value="">All</option>
@@ -128,11 +126,8 @@ export default async function AccountingPage({ searchParams }: { searchParams: P
         {/* UX-022 / UX-009: a server action (same push as POST /api/gl/exports) so the buttons can show their pending state. */}
         <ConfirmingForm action={pushToGlAction} className="flex flex-wrap items-center gap-3 p-4 text-sm"
           confirmText={rows.length > pushed ? `Push ${rows.length - pushed} line${rows.length - pushed === 1 ? "" : "s"} as a new GL batch? They will be marked pushed.` : undefined}>
-          <input type="hidden" name="period" value={preset} />
-          <input type="hidden" name="from" value={isIsoDate(p.from) ? p.from : ""} />
-          <input type="hidden" name="to" value={isIsoDate(p.to) ? p.to : ""} />
-          <input type="hidden" name="type" value={filter.type} />
-          <input type="hidden" name="batch" value={filter.batch} />
+          {/* CR-223: the dates this page showed, not the preset's name, so a click after midnight at month end pushes the month on screen. */}
+          {Object.entries(pushFormFields(filter)).map(([name, value]) => <input key={name} type="hidden" name={name} value={value} />)}
           <SubmitButton pending="Preparing file…" name="format" value="xlsx" disabled={!rows.length} className="rounded-md bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-500 disabled:opacity-50">Push &amp; download Excel</SubmitButton>
           <SubmitButton pending="Preparing file…" name="format" value="csv" disabled={!rows.length} className="rounded-md border border-slate-300 px-4 py-2 font-medium hover:bg-slate-50 disabled:opacity-50">Push &amp; download CSV</SubmitButton>
           <SubmitButton pending="Preparing file…" name="format" value="json" disabled={!rows.length} className="rounded-md border border-slate-300 px-4 py-2 font-medium hover:bg-slate-50 disabled:opacity-50">Push &amp; download JSON</SubmitButton>

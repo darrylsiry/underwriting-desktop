@@ -41,6 +41,12 @@ export async function listPostings(f: LedgerFilter, db: Queryable = policyDb, lo
   return rows;
 }
 
+/** The journal `listPostings` would list first, or null with none booked: the docs pages' example, read as one row (CR-215). */
+export async function firstJournalNo(): Promise<string | null> {
+  const { rows } = await policyDb.query<{ journal_no: string }>("SELECT journal_no FROM gl_postings ORDER BY posted_at, journal_no, line_no LIMIT 1");
+  return rows[0]?.journal_no ?? null;
+}
+
 /** One journal with its lines, or null when no such journal number was booked. */
 export async function getJournal(journalNo: string): Promise<Journal | null> {
   const { rows } = await policyDb.query<Posting>(`SELECT ${POSTING_COLUMNS} FROM gl_postings WHERE journal_no = $1 ORDER BY line_no`, [journalNo]);
@@ -105,7 +111,8 @@ const usDate = (iso: string) => { const [y, m, d] = iso.split("-"); return `${m}
 export async function postPolicyBound(client: PoolClient, p: BindPosting): Promise<{ journal_no: string; lines: JournalLine[] }> {
   const lines = bindJournal(p.amounts);
   if (!isBalanced(lines)) throw new Error("Journal is out of balance");
-  const journal_no = (await client.query<{ n: string }>("SELECT 'JE-' || lpad(nextval('gl_journal_seq')::text, 6, '0') AS n")).rows[0].n;
+  // CR-237: paddedSeq, not a bare lpad, which would cut the millionth journal to JE-100000.
+  const journal_no = (await client.query<{ n: string }>(`SELECT 'JE-' || ${paddedSeq("gl_journal_seq", 6)} AS n`)).rows[0].n;
   const description = `${TRANSACTION_LABEL[p.transactionType]} bound: ${p.policyNumber}, ${p.insuredName} (${usDate(p.effectiveDate)} to ${usDate(p.expirationDate)})`;
   for (const l of lines) {
     await client.query(
@@ -168,6 +175,7 @@ const EXPORT_HEADER = [
   "Quote", "Submission", "Source action", "UW action (audit)", "Policy", "Export batch",
 ];
 const EXPORT_WIDTHS = [11, 5, 12, 22, 10, 13, 9, 34, 12, 12, 60, 13, 34, 12, 12, 13, 28, 16, 10, 13, 60, 50, 20];
+const EXPORT_INTEGER_COLUMNS = [EXPORT_HEADER.indexOf("Line")];   // CR-197: line 1, not 1.00; Debit and Credit stay money
 
 export type LedgerFile = { filename: string; contentType: string; body: Uint8Array };
 
@@ -198,7 +206,7 @@ export function renderLedger(rows: Posting[], f: LedgerFilter, format: ExportFor
   }
   return {
     filename: `${stem}.xlsx`, contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    body: toXlsx("Sub-ledger", EXPORT_HEADER, data, EXPORT_WIDTHS),
+    body: toXlsx("Sub-ledger", EXPORT_HEADER, data, EXPORT_WIDTHS, new Date(), EXPORT_INTEGER_COLUMNS),
   };
 }
 
