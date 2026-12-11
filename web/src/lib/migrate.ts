@@ -3,6 +3,7 @@ import path from "node:path";
 import { Pool } from "pg";
 import { MIGRATION_LOCK, withAdvisoryLock } from "./advisory-lock.ts";
 import { pools, type DbName } from "./db";
+import { GL_TIME_ZONE } from "./gl-journal.ts";
 
 // CR-096: the restricted runtime roles in db/roles.sql can't change the schema, so migrations can
 // connect as the owner instead. Unset, they run on the app's own connection, as they always have.
@@ -23,6 +24,9 @@ async function applyMigrations(pool: Pool, dir: string): Promise<void> {
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
+      // CURRENT_DATE in a seed is the app's today (todayIso), not the server's UTC date, which runs a day ahead
+      // from 7 PM to midnight in New York. For this migration's transaction only.
+      await client.query("SELECT set_config('TimeZone', $1, true)", [GL_TIME_ZONE]);
       await client.query(fs.readFileSync(path.join(dir, file), "utf8"));
       await client.query("INSERT INTO schema_migrations (name) VALUES ($1)", [file]);
       await client.query("COMMIT");

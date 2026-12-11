@@ -1141,5 +1141,20 @@ read this to replay the build quickly.
   - **Node's test runner strips TypeScript and refuses parameter properties.** `constructor(message, readonly field)` failed to load every test file that imported it; write the field out.
   - **A sandbox run leaves its own rate version active.** After `scripts/uat.sh sandbox`, every workbench reads "Rating out of date" (2026.1 → uat.…) because the rate-admin test activated one. Save & rate before checking anything else there.
   - **The sandbox's documents read cleanly,** so no file shows Looks right. To see it, mark a field inferred in the sandbox's customer database.
-  - **A test that depends on today's date drifts.** step-33's "seeded book at about 25%" now reads 27.3%, on the last commit too, because seeded policies have expired since Nov 3. It wasn't changed here.
+  - **step-33's "seeded book at about 25%" test failed during this step** (27.3%), on the last commit too. The cause wasn't this step: see the next entry.
 - **How to show it:** pick a quoted file with no open claims and reopen its intake. Add an open $250,000 loss, correct the named insured, then Save & accept intake. The message says the quote no longer matches, the desk says "Issue revised quote", and the quote page shows the amber link instead of Bind. On the workbench, clear the Large open claim referral: the quote form lists the adjuster's report under "Added for v2". On a file that already had an open claim, v1 had that line and nothing is added.
+
+## Fix: migrations run in the app's time zone, so the seeded book isn't read a day early in the evening
+- **Prompt used:** "Do this task here: Stop the seeded book's loss ratio drifting with the date", from a card raised when step-33's "seeded book at about 25%" test failed during step-35.
+- **What changed:** `migrate.ts` runs each migration with the session time zone set to `GL_TIME_ZONE` (New York), for that transaction only. A new test checks that a seeded policy's dates are relative to the app's today.
+- **Why it failed:** migration `policy/004` dates the book from `CURRENT_DATE`, which Postgres takes from the server's time zone (UTC). The app's today (`todayIso`) is New York's. From 7 PM to midnight Eastern (8 PM in summer) UTC is already tomorrow, so a fresh database's book was a day ahead of the app. A policy starting "tomorrow" wasn't in force yet, and underwriter2's desk read 27.3% instead of 26%. The test only failed in that window; it was never the slow drift step-33 described.
+- **Files:** `web/src/lib/migrate.ts`, `web/src/lib/persistence.test.ts`, `docs/BUILD_LOG.md`
+- **Commit:** `fix: migrations run in the app's time zone, so the seeded book isn't read a day early in the evening`
+- **Decisions:**
+  - **Fix the seed's date, not the test.** The same mismatch put every fresh database (tests, sandbox UAT, a new live-repo build) a day off for those hours. Runtime queries already pass the app's date, and 004 is the only migration that reads `CURRENT_DATE`.
+  - **Transaction-local, not on the connection.** Only migrations change. No migration has a timestamp literal without an offset, and the one time-zone expression (`006`) names its zone, so nothing else moves.
+  - **The live book is unchanged.** It ran 004 long ago and won't run it again. Its desks drift as step-33 accepted (18-32% for the first 120 days). If live seeded around Oct 23, underwriter2 reads about 31% today, the highest desk; underwriter1 reads 25%.
+- **Dead ends / gotchas:**
+  - **A test that fails only in the evening looks like date drift.** It failed the same on the previous commit, which pointed at the date; the value matched a one-day offset exactly, which pointed at the time zone. Check `date` against `date -u` when a date test fails after 7 PM.
+  - **Reproduce it before midnight.** The new test fails only while the UTC and New York dates differ, so the failing run had to come before the fix and before midnight Eastern.
+

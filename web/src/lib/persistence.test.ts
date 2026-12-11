@@ -469,6 +469,16 @@ test("retyping the same states in another order changes nothing; a new state doe
 const tool = (name: string) => APP_TOOLS.find((t) => t.name === name)!;
 const toolCtx = { actor: ACTOR, origin: "http://test", today: todayIso() };
 
+test("the seeded book is dated from the app's today, not the database server's UTC date", options, async () => {
+  // 004 dates the book from CURRENT_DATE. From 7 PM to midnight in New York the server's UTC date is already tomorrow,
+  // so the book read a day early and the desk's ratio was off until midnight (the 27% the test below caught).
+  const sql = readFileSync(new URL("../../migrations/policy/004_book_policies.sql", import.meta.url), "utf8");
+  const [, start, end] = /\('GL-25-70001'.*?CURRENT_DATE \+ (-?\d+), CURRENT_DATE \+ (-?\d+)/.exec(sql)!;
+  const { rows } = await policyDb.query<{ effective_date: string; expiration_date: string }>(
+    "SELECT effective_date::text, expiration_date::text FROM book_policies WHERE policy_number = 'GL-25-70001'");
+  assert.deepEqual(rows[0], { effective_date: addDays(todayIso(), Number(start)), expiration_date: addDays(todayIso(), Number(end)) });
+});
+
 test("a database that ran the migrations shows the seeded book at about 25%, on the desk and to the assistant", options, async () => {
   const { kpis } = await loadDashboard("underwriter2");   // not ACTOR: other tests add policies to that desk
   assert.ok(kpis.lossRatio! >= 0.235 && kpis.lossRatio! <= 0.265, String(kpis.lossRatio));
