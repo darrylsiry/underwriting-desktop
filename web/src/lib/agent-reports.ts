@@ -106,7 +106,9 @@ export const runDate = (run: string | null) => (run && /(\d{4}-\d{2}-\d{2})/.exe
 
 function runInstant(run: string | null, timeZone: string): string | null {
   const m = run && /(\d{4}-\d{2}-\d{2})[,\sT]+(\d{1,2}:\d{2})/.exec(run);
-  return m ? zonedInstant(m[1], m[2], timeZone) : null;
+  // CR-243: a shape that isn't a real date and time (24:30, month 13) reads as no time, not a RangeError.
+  if (!m || Number.isNaN(Date.parse(`${m[1]}T${m[2].padStart(5, "0")}:00Z`))) return null;
+  return zonedInstant(m[1], m[2], timeZone);
 }
 
 const cells = (line: string) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());

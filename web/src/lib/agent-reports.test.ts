@@ -156,6 +156,16 @@ test("unrecognised or empty reports read as empty, never throw", () => {
   assert.equal(parseReport("code", "").runAt, null);
 });
 
+// CR-243: a Run line with an impossible date or time reads as "no time", never as a thrown RangeError.
+test("a Run line with an impossible time keeps its text but has no instant", () => {
+  for (const run of ["2026-11-21 24:30", "2026-13-01 10:00", "2026-11-21 10:60"]) {
+    const r = parseReport("code", `# Code review: x\n\n- **Run:** ${run}\n`);
+    assert.equal(r.run, run);
+    assert.equal(r.runAt, null, run);
+  }
+  assert.equal(parseReport("code", "# Code review: x\n\n- **Run:** 2026-11-21 9:05\n").runAt, "2026-11-21T14:05:00.000Z");
+});
+
 test("a report says which agent wrote it, even with a harness note above its title", () => {
   assert.deepEqual([CODE_1, UX, UAT].map(agentOfReport), ["code", "ux", "uat"]);
   assert.equal(agentOfReport("# Security review: Underwriting Desktop\n"), "security");

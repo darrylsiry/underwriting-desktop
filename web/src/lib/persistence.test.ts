@@ -1028,3 +1028,50 @@ test("a FEIN finds its customer and submissions with or without the dash (CR-205
   await customerDb.query("UPDATE submissions SET data = jsonb_set(data, '{applicant,fein}', to_jsonb($2::text)) WHERE id = $1", [sub.id, bare]);
   assert.ok((await find(fein)).submissions.some((s) => s.reference === sub.reference));
 });
+
+// --- platform: the evidence tables refuse TRUNCATE, and the audit trail's reads have indexes (CR-249, CR-256) ---
+
+test("the evidence tables refuse a TRUNCATE, whatever role connects, and keep every row (CR-249)", options, async () => {
+  await policyDb.query("INSERT INTO login_events (username, success) VALUES ('underwriter1', true)");
+  await policyDb.query("INSERT INTO audit_events (actor, action, entity_type, entity_id) VALUES ($1, 'test.event', 'test', '1')", [ACTOR]);
+  for (const table of ["audit_events", "gl_postings", "login_events"]) {
+    const client = await policyDb.connect();
+    try {
+      const count = async () => Number((await client.query<{ n: string }>(`SELECT count(*) AS n FROM ${table}`)).rows[0].n);
+      const before = await count();
+      await client.query("BEGIN");   // rolled back either way, so a TRUNCATE that wasn't refused can't empty a table other tests read
+      await assert.rejects(client.query(`TRUNCATE ${table}`), (err: { code?: string; message: string }) =>
+        err.code === "42501" && err.message === `${table} is append-only: TRUNCATE is not allowed`, table);
+      await client.query("ROLLBACK");
+      assert.equal(await count(), before, table);
+    } finally {
+      await client.query("ROLLBACK").catch(() => {});
+      client.release();
+    }
+  }
+});
+
+test("the desk, the Audit page and the one-action view read the audit trail by index, not by scanning it (CR-256)", options, async () => {
+  const client = await policyDb.connect();
+  try {
+    await client.query("BEGIN");
+    // The test table is small enough that a scan, or a few rows sorted, would win anyway: ask whether an index can give
+    // the rows in the order the page reads them, which is what keeps these reads cheap as the trail grows.
+    for (const setting of ["enable_seqscan", "enable_bitmapscan", "enable_sort"]) await client.query(`SET LOCAL ${setting} = off`);
+    const plan = async (sql: string, params: unknown[]) =>
+      (await client.query<{ "QUERY PLAN": string }>(`EXPLAIN ${sql}`, params)).rows.map((r) => r["QUERY PLAN"]).join("\n");
+    const desk = await plan("SELECT occurred_at, action, summary FROM audit_events WHERE actor = $1 ORDER BY occurred_at DESC, id DESC LIMIT 8", [ACTOR]);
+    assert.match(desk, /audit_events_actor/, desk);
+    assert.doesNotMatch(desk, /\bSort\b/, desk);
+    const range = await plan("SELECT * FROM audit_events WHERE occurred_at >= $1 AND occurred_at < $2 ORDER BY occurred_at DESC, id DESC LIMIT 500",
+      [new Date(Date.now() - 86_400_000), new Date()]);
+    assert.match(range, /audit_events_time/, range);
+    assert.doesNotMatch(range, /\bSort\b/, range);
+    await client.query("SET LOCAL enable_sort = on");   // one action's few rows are sorted after the lookup
+    const action = await plan("SELECT * FROM audit_events WHERE correlation_id = $1 ORDER BY id", [randomUUID()]);
+    assert.match(action, /audit_events_correlation/, action);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+  }
+});

@@ -24,7 +24,9 @@ for name in "$@"; do
   [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Bad username '$name' (letters, digits, . _ - only)"; exit 1; }
 done
 for name in "$@"; do
-  if grep -q "^$name=" "$CRED"; then echo "$name already exists"; continue; fi
+  # CR-233: the whole name as fixed text, so the dot in a.b doesn't match axb. No -q: grep reads all
+  # of cut's output, so pipefail never sees cut stopped by a closed pipe.
+  if cut -d= -f1 "$CRED" | grep -xF -- "$name" > /dev/null; then echo "$name already exists"; continue; fi
   echo "$name=$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20)" >> "$CRED"
   echo "added $name"
 done

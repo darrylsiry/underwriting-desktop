@@ -2,7 +2,7 @@ import { after } from "next/server";
 import { policyDb } from "./db";
 import { loadUsers } from "./basic-auth";
 import {
-  buildReport, clientInfo, GEO_MAX_ATTEMPTS, geoFailureIsFinal, isPublicIp, noteFailedSignIn, recordedClient, sanitizeGeo, signInLimited, summaryFromTotals, windowStart,
+  addressKey, buildReport, clientInfo, FAILED_SIGNINS, GEO_MAX_ATTEMPTS, geoFailureIsFinal, isPublicIp, noteFailedSignIn, recordedClient, sanitizeGeo, signInLimited, summaryFromTotals, windowStart,
   type FailureWindows, type Geo, type LoginEvent, type LoginMethod, type LoginReport, type UserSummary, type UserTotalsRow,
 } from "./login-meta";
 
@@ -61,6 +61,27 @@ const failedSignIns = ((globalThis as unknown as { __failedSignIns?: FailureWind
 /** True when this address has failed too often lately: the attempt is refused unchecked and unrecorded. */
 export const tooManyFailedSignIns = (ip: string | null) => signInLimited(failedSignIns, ip);
 export const countFailedSignIn = (ip: string | null) => noteFailedSignIn(failedSignIns, ip);
+
+/** Seconds until this address's failures stop counting, for a refused attempt's Retry-After (CR-254). */
+export function signInRetryAfter(ip: string | null, now = Date.now()): number {
+  const key = addressKey(ip);
+  const w = key ? failedSignIns.get(key) : undefined;
+  return Math.max(1, Math.ceil(((w?.start ?? now) + FAILED_SIGNINS.windowMs - now) / 1000));
+}
+
+/**
+ * A wrong HTTP Basic password (CR-254), already counted toward the limit by the middleware. One failed
+ * row per address and hour, under the login it named or UNKNOWN_USER, in the same window map as
+ * noteApiLogin: a run of guesses shows in the sign-in report without filling it.
+ */
+export function noteFailedApiLogin(username: string, headers: Headers): void {
+  const hour = Math.floor(Date.now() / 3_600_000);
+  const key = `\nfailed\n${addressKey(clientInfo(headers).ip) ?? ""}`;   // a login's own key starts with its name, never a newline
+  if (apiSeen.get(key) === hour) return;
+  apiSeen.set(key, hour);
+  if (apiSeen.size > 5_000) apiSeen.clear();
+  recordLogin(username, false, "api", headers).catch((err) => console.error("login-events: failed api login not recorded", err));
+}
 
 /** Where an address is, from ipwho.is (keyless, no account). Null when the service can't say. */
 export async function lookupGeo(ip: string): Promise<{ geo: Geo | null; source: string }> {

@@ -23,8 +23,8 @@ function project(rebuild = "") {
   for (const r of REPORTS) { writeFileSync(path.join(root, `docs/${r}.md`), "report"); at(`docs/${r}.md`, 3600); }
   writeFileSync(path.join(root, "docs/AGENT_LEDGER.json"), "{}");
   at("docs/AGENT_LEDGER.json", 1800);
-  const run = (input = '{"tool_name":"Bash","tool_input":{"command":"cp a b"}}') => {
-    const r = spawnSync("sh", [HOOK], { input, encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root } });
+  const run = (input = '{"tool_name":"Bash","tool_input":{"command":"cp a b"}}', env: Record<string, string> = {}) => {
+    const r = spawnSync("sh", [HOOK], { input, encoding: "utf8", env: { ...process.env, CLAUDE_PROJECT_DIR: root, ...env } });
     return { status: r.status, stdout: r.stdout };
   };
   const rebuilds = () => (existsSync(path.join(root, "rebuilds.txt")) ? readFileSync(path.join(root, "rebuilds.txt"), "utf8").length : 0);
@@ -94,9 +94,9 @@ function publishing(send = "") {
   const conf = path.join(p.root, ".fly-reports-publish");
   return { ...p, conf, sends, on: () => writeFileSync(conf, "url=https://example.test\ntoken=x\n") };
 }
-async function until(done: () => boolean) {
+async function until(done: () => boolean, message = "the background send never finished") {
   for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.ok(done(), "the background send never finished");
+  assert.ok(done(), message);
 }
 
 test("with publishing off nothing is sent, however the reports change", async () => {
@@ -109,14 +109,22 @@ test("with publishing off nothing is sent, however the reports change", async ()
   p.done();
 });
 
+// CR-217: an `rm` that takes its time, so the gap between the hook's steps is wide enough to see.
+function slowRm(root: string): Record<string, string> {
+  const bin = path.join(root, "slow-bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "rm"), `#!/bin/sh\nsleep 1\nexec /bin/rm "$@"\n`, { mode: 0o755 });
+  return { PATH: `${bin}:${process.env.PATH}` };
+}
+
 test("with publishing on a new report is sent once, without holding up the session", async () => {
   const p = publishing();
   p.on();
   p.at("docs/CODE_REVIEW.md", 60);
-  assert.deepEqual(p.run(), { status: 0, stdout: "" });
-  await until(() => existsSync(`${p.conf}.sent`));
+  assert.deepEqual(p.run(undefined, slowRm(p.root)), { status: 0, stdout: "" });
+  // CR-217: the hook marks the send done, then clears the retry marker, as two steps; wait for both together.
+  await until(() => existsSync(`${p.conf}.sent`) && !existsSync(`${p.conf}.try`), "a send that worked doesn't hold back the next");
   assert.equal(p.sends(), 1);
-  assert.ok(!existsSync(`${p.conf}.try`), "a send that worked doesn't hold back the next");
   p.run();
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(p.sends(), 1, "dealt with, not sent on every later tool");

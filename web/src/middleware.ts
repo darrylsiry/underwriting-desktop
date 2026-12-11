@@ -1,7 +1,8 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { loadUsers } from "@/lib/basic-auth";
-import { basicUser, forwardedHeaders, PUBLIC_PATH, requestUser } from "@/lib/gate";
-import { noteApiLogin } from "@/lib/login-events";
+import { checkRequest, forwardedHeaders, PUBLIC_PATH } from "@/lib/gate";
+import { countFailedSignIn, noteApiLogin, noteFailedApiLogin, signInRetryAfter, tooManyFailedSignIns } from "@/lib/login-events";
+import { clientInfo } from "@/lib/login-meta";
 import { SESSION_COOKIE, sessionKey } from "@/lib/session";
 
 // The sign-in gate for the public deployment, on when BASIC_AUTH_USERS (or BASIC_AUTH_PASSWORD) is
@@ -13,13 +14,30 @@ import { SESSION_COOKIE, sessionKey } from "@/lib/session";
 export const config = { runtime: "nodejs", matcher: "/((?!_next/static|_next/image|favicon.ico).*)" };
 
 const CHALLENGE = { "WWW-Authenticate": 'Basic realm="Underwriting Desktop", charset="UTF-8"' };
+// CR-254: HTTP Basic counts toward the sign-in form's own limit, on the same per-address count.
+const LIMITER = { limited: tooManyFailedSignIns, fail: countFailedSignIn };
 
 export function middleware(req: NextRequest) {
   const users = loadUsers(process.env);
-  const name = users.size ? requestUser(req.cookies.get(SESSION_COOKIE)?.value, req.headers.get("authorization"), users, sessionKey(process.env)) : null;
+  const { ip } = clientInfo(req.headers);
+  const seen = users.size ? checkRequest(req.cookies.get(SESSION_COOKIE)?.value, req.headers.get("authorization"), users, sessionKey(process.env), ip, LIMITER) : null;
+  const name = seen?.user ?? null;
+  const path = req.nextUrl.pathname;
+  if (seen?.limited) {
+    // CR-254: as on the sign-in form, an address that has failed too often isn't heard until its window ends:
+    // the password wasn't checked, on any path, so the answer says nothing about whether it was right.
+    const wait = signInRetryAfter(ip);
+    const minutes = Math.ceil(wait / 60);
+    const message = `Too many failed sign-ins from your network. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+    const limited = { "Retry-After": String(wait), "Cache-Control": "no-store" };
+    return path.startsWith("/api/")
+      ? NextResponse.json({ error: { code: "too_many_attempts", message } }, { status: 429, headers: limited })
+      : new NextResponse(message, { status: 429, headers: { ...limited, "Content-Type": "text/plain; charset=utf-8" } });
+  }
+  // CR-254: a wrong Basic password is in the sign-in log too (one row per address and hour).
+  if (seen?.failed) noteFailedApiLogin(seen.failed, req.headers);
   // Only this middleware may say who is signed in: anything the client sent under that name is dropped.
   const headers = forwardedHeaders(req.headers, name);
-  const path = req.nextUrl.pathname;
   if (PUBLIC_PATH.test(path)) return NextResponse.next({ request: { headers } });
   if (!users.size) {
     // Fail closed on the public deployment (SEC-001): with no logins configured, Fly would otherwise
@@ -34,8 +52,7 @@ export function middleware(req: NextRequest) {
 
   if (name) {
     // Every HTTP Basic caller shows up in the sign-in report, whichever route it reached (CR-093).
-    const basic = basicUser(req.cookies.get(SESSION_COOKIE)?.value, req.headers.get("authorization"), users, sessionKey(process.env));
-    if (basic) noteApiLogin(basic, req.headers);
+    if (seen?.basic) noteApiLogin(name, req.headers);
     return NextResponse.next({ request: { headers } });
   }
 

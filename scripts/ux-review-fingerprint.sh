@@ -26,6 +26,16 @@ paths=(
   web/src/lib/pdf-writer.ts
   web/src/lib/quote-pdf.ts
   web/src/lib/policy-pdf.ts
+  # CR-228: the renewal memo, the stage and status words, the comparisons and the date and number
+  # formats decide what users read too.
+  web/src/lib/renewal-memo-pdf.ts
+  web/src/lib/stage.ts
+  web/src/lib/submission.ts
+  web/src/lib/renewal-compare.ts
+  web/src/lib/quote-drift.ts
+  web/src/lib/format.ts
+  web/src/lib/time.ts
+  web/src/lib/text.ts
   services/rating/app/templates
   services/rating/app/admin.py
 )

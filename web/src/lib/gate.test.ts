@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { AUTH_USER_HEADER, loadUsers } from "./basic-auth.ts";
-import { basicUser, forwardedHeaders, PUBLIC_PATH, requestUser } from "./gate.ts";
+import { basicUser, checkRequest, forwardedHeaders, PUBLIC_PATH, requestUser } from "./gate.ts";
+import { FAILED_SIGNINS, noteFailedSignIn, signInLimited, UNKNOWN_USER, type FailureWindows } from "./login-meta.ts";
 import { signSession } from "./session.ts";
 
 const KEY = "test-signing-key";
@@ -48,4 +49,54 @@ test("basicUser names HTTP Basic logins only: a live session is not a new login 
   assert.equal(basicUser(cookie, basic, users, key), null, "the session is what proved it");
   assert.equal(basicUser(undefined, null, users, key), null);
   assert.equal(requestUser(cookie, null, users, key), "ann");
+});
+
+// CR-254: HTTP Basic is held to the sign-in form's limit, on the one per-address count the form keeps.
+const limiter = (seen: FailureWindows = new Map()) => ({ seen, limited: (ip: string | null) => signInLimited(seen, ip), fail: (ip: string | null) => noteFailedSignIn(seen, ip) });
+
+test("wrong HTTP Basic passwords from one address get twenty 401s, then a 429 without the password being checked (CR-254)", () => {
+  const l = limiter();
+  const ip = "203.0.113.9";
+  const answers = Array.from({ length: FAILED_SIGNINS.attempts + 1 }, () => checkRequest(undefined, basic("underwriter1:wrong"), users, KEY, ip, l));
+  for (const a of answers.slice(0, -1)) assert.deepEqual(a, { user: null, basic: false, limited: false, failed: "underwriter1" });
+  assert.deepEqual(answers.at(-1), { user: null, basic: false, limited: true, failed: null });
+  assert.equal(signInLimited(l.seen, ip), true, "the sign-in form is limited for that address too");
+  assert.deepEqual(checkRequest(undefined, basic("underwriter1:one"), users, KEY, ip, l), { user: null, basic: false, limited: true, failed: null },
+    "the right password from a limited address is refused unchecked, so a 429 never says a guess was right");
+  assert.deepEqual(checkRequest(undefined, basic("underwriter2:two"), users, KEY, "198.51.100.7", l), { user: "underwriter2", basic: true, limited: false, failed: null },
+    "a correct password from another address still gets through");
+  assert.deepEqual(checkRequest(cookie("underwriter1"), basic("underwriter1:wrong"), users, KEY, ip, l), { user: "underwriter1", basic: false, limited: false, failed: null },
+    "a live session isn't a guess, whatever else the request carries");
+});
+
+test("failures the sign-in form counted limit HTTP Basic too (CR-254)", () => {
+  const l = limiter();
+  for (let n = 0; n < FAILED_SIGNINS.attempts; n++) noteFailedSignIn(l.seen, "203.0.113.9");   // as signInAction counts them
+  assert.equal(checkRequest(undefined, basic("underwriter1:one"), users, KEY, "203.0.113.9", l).limited, true);
+});
+
+test("a failed Basic attempt names the login it tried only when that login exists; a request with no Basic header is no attempt (CR-254)", () => {
+  const l = limiter();
+  assert.equal(checkRequest(undefined, basic("underwriter2:wrong"), users, KEY, "203.0.113.9", l).failed, "underwriter2");
+  assert.equal(checkRequest(undefined, basic("mallory:guess"), users, KEY, "203.0.113.9", l).failed, UNKNOWN_USER);
+  assert.equal(checkRequest(undefined, basic("no-colon"), users, KEY, "203.0.113.9", l).failed, UNKNOWN_USER);
+  assert.equal(checkRequest(undefined, "Basic %%%", users, KEY, "203.0.113.9", l).failed, UNKNOWN_USER);
+  assert.equal(l.seen.get("203.0.113.9")?.count, 4);
+  for (const authorization of [null, "Bearer token", ""]) {
+    assert.deepEqual(checkRequest(cookie("removed"), authorization, users, KEY, "203.0.113.9", l), { user: null, basic: false, limited: false, failed: null });
+  }
+  assert.equal(l.seen.get("203.0.113.9")?.count, 4, "no Basic header, nothing counted");
+  assert.deepEqual(checkRequest(undefined, basic("underwriter1:wrong"), users, KEY, null, l), { user: null, basic: false, limited: false, failed: "underwriter1" },
+    "an address the gate can't name is never limited, as on the form");
+});
+
+test("the middleware and the sign-in form share one limiter and one sign-in log (CR-254)", () => {
+  const middleware = readFileSync("src/middleware.ts", "utf8");
+  const form = readFileSync("src/app/signin/actions.ts", "utf8");
+  for (const fn of ["tooManyFailedSignIns", "countFailedSignIn"]) {
+    assert.match(form, new RegExp(`\\b${fn}\\b`));
+    assert.match(middleware, new RegExp(`\\b${fn}\\b`), `middleware uses ${fn}`);
+  }
+  assert.match(middleware, /import \{[^}]*\btooManyFailedSignIns\b[^}]*\} from "@\/lib\/login-events"/);
+  assert.match(middleware, /\bnoteFailedApiLogin\b/);
 });

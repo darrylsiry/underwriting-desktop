@@ -10,7 +10,9 @@ import threading
 import time
 
 import psycopg
+import pytest
 
+from tests.test_api import ON_SEEDED_RATES
 from tests.test_rate_admin import AS_PAT, edit
 
 _labels = itertools.count(1)
@@ -276,3 +278,20 @@ def test_a_mod_range_without_1_cant_be_activated(client):
         res = client.post(f"/rate-versions/{vid}/activate", json={"reason": "test"}, headers=AS_PAT)
         assert res.status_code in (400, 409, 422) and message in res.text
         assert next(v["id"] for v in client.get("/rate-versions").json() if v["status"] == "active") == active
+
+
+def test_the_logs_refuse_a_truncate_and_keep_their_rows(client):
+    """CR-249: the append-only triggers fire per row, which a TRUNCATE never does; a statement trigger refuses it."""
+    from app import db
+    assert client.post("/rate", json=ON_SEEDED_RATES).status_code == 200
+    new_draft(client)
+    for table in ("rating_log", "rate_table_audit"):
+        with db.pool.connection() as conn:
+            before = conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            assert before > 0
+            try:   # rolled back either way, so a TRUNCATE that wasn't refused can't empty a table later tests read
+                with pytest.raises(psycopg.errors.InsufficientPrivilege, match=f"{table} is append-only: TRUNCATE is not allowed"):
+                    conn.execute(f"TRUNCATE {table}")
+            finally:
+                conn.rollback()
+            assert conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == before
