@@ -135,7 +135,7 @@ export function AssistantChat({ user, model, enabled, suggestions, initialQuesti
         <div ref={bottom} />
       </div>
 
-      <form className="sticky bottom-4 flex items-end gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-md"
+      <form className="sticky bottom-4 flex items-end gap-2 rounded-xl border border-slate-200 bg-white p-2 shadow-md focus-within:border-indigo-400 focus-within:ring-2 focus-within:ring-indigo-200"
         onSubmit={(e) => { e.preventDefault(); void ask(input); }}>
         <textarea ref={box} value={input} onChange={(e) => setInput(e.target.value)} rows={2} disabled={!enabled}
           placeholder={`Ask about anything in the app, ${user}… (Enter to send, Shift+Enter for a new line)`}

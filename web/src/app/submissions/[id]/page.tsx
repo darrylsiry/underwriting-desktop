@@ -6,10 +6,14 @@ import { when, whenDate } from "@/components/ui";
 import { auditTrail } from "@/lib/audit";
 import { recordedApart } from "@/lib/timeline-merge";
 import { isOpenLoss } from "@/lib/referrals";
+import { quotesForSubmission } from "@/lib/quotes";
+import { closedByDecline } from "@/lib/stage";
+import { moneyExact } from "@/lib/format";
 import { plural } from "@/lib/text";
 import { dataFingerprint, getSubmission, listDocuments, missingForRating } from "@/lib/submissions";
 import {
-  FIELD_DEFS, SECTIONS, fieldLabel, fieldValueText, formatValue, getPath, openAttention, toInput, type FieldDef, type FieldMeta, type Value,
+  FIELD_DEFS, LOSS_STATUSES, SECTIONS, fieldLabel, fieldValueText, formatValue, getPath, openAttention, toInput,
+  type FieldDef, type FieldMeta, type Loss, type Value,
 } from "@/lib/submission";
 import { declineAction, reopenDeclinedAction, reopenIntakeAction, reviewAction } from "../actions";
 import { ConfirmForm } from "@/components/confirm-form";
@@ -17,10 +21,10 @@ import { Flash } from "@/components/flash";
 import { ReasonForm } from "@/components/reason-form";
 import { StageChip } from "@/components/stage-chip";
 import { submissionStagesById } from "@/lib/dashboard";
-import { DECLINE_REASONS, closureText } from "@/lib/file-closure";
+import { DECLINE_REASONS, closureText, declineConfirmText } from "@/lib/file-closure";
 import { policiesForSubmission } from "@/lib/policies";
 import { rateableClasses } from "@/lib/worksheets";
-import { ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, ActionTextarea, FieldMessage } from "./action-form";
+import { ActionCheckbox, ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, ActionTextarea, FieldMessage } from "./action-form";
 
 export const dynamic = "force-dynamic";
 
@@ -37,7 +41,7 @@ export default async function ReviewPage({ params, searchParams }: Props) {
   const { msg, error } = await searchParams;
   const sub = await getSubmission(id);
   if (!sub) notFound();
-  const [documents, history, policies, stages, classes] = await Promise.all([listDocuments(id), auditTrail("submission", id), policiesForSubmission(id), submissionStagesById([id]), rateableClasses()]);
+  const [documents, history, policies, stages, classes, quotes] = await Promise.all([listDocuments(id), auditTrail("submission", id), policiesForSubmission(id), submissionStagesById([id]), rateableClasses(), quotesForSubmission(id)]);
   const stage = stages.get(id);
   const bound = policies.length > 0;
   const declined = sub.status === "declined";
@@ -47,9 +51,13 @@ export default async function ReviewPage({ params, searchParams }: Props) {
   const conflicts = new Map(ex.conflicts.map((c) => [c.path, c]));
   const docTypes = new Map(ex.documents.map((d) => [d.filename, d]));
   const unreadDocuments = ex.documents.filter((d) => d.method === "not_read").length;   // CR-147
+  const confirmed = sub.confirmed_fields ?? {};
+  const losses = sub.data.loss_history ?? [];
+  // UX-058: a row as the documents read it, to show what a correction changed; none means the underwriter added it.
+  const asRead = (l: Loss) => (ex.submission.loss_history ?? []).find((r) => r.date === l.date && r.description === l.description);
   // UX-075: the same test as the Received list's counts, so the two numbers agree; missing fields come first.
   const toCheck = FIELD_DEFS.flatMap((d) => {
-    const reason = openAttention(d.path, getPath(sub.data, d.path), ex.fields[d.path], conflicts.has(d.path), sub.corrected_fields.includes(d.path));
+    const reason = openAttention(d.path, getPath(sub.data, d.path), ex.fields[d.path], conflicts.has(d.path), sub.corrected_fields.includes(d.path) || d.path in confirmed);
     return reason ? [{ def: d, reason }] : [];
   }).sort((a, b) => Number(b.reason === "Required for rating") - Number(a.reason === "Required for rating"));
 
@@ -73,7 +81,7 @@ export default async function ReviewPage({ params, searchParams }: Props) {
               </ActionSubmit>
               {/* UX-075: Accept stays in view. After Save, so Enter in a field still saves rather than accepts. */}
               <ActionSubmit name="intent" value="accept" pending="Accepting…" className="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-emerald-500">
-                Save &amp; accept
+                Save &amp; accept intake{/* UX-091: one label for one action */}
               </ActionSubmit>
             </span>
           )}
@@ -90,7 +98,8 @@ export default async function ReviewPage({ params, searchParams }: Props) {
         {declined && sub.decline && (
           <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-slate-200 bg-slate-100 px-3 py-2 text-sm text-slate-800">
             <span>{closureText("Declined", sub.decline)}.</span>
-            <ConfirmForm action={reopenDeclinedAction.bind(null, id)} confirmText={`Reopen ${sub.reference}? It goes back where it was. A quote closed with it stays closed, so issue a new version.`} pending="Reopening…" className="font-medium text-indigo-700 hover:underline">Reopen</ConfirmForm>
+            {/* UX-096: the quote sentence only when a quote did close with it. */}
+            <ConfirmForm action={reopenDeclinedAction.bind(null, id)} confirmText={`Reopen ${sub.reference}? It goes back where it was.${quotes.some(closedByDecline) ? " A quote closed with it stays closed, so issue a new version." : ""}`} pending="Reopening…" className="font-medium text-indigo-700 hover:underline">Reopen</ConfirmForm>
           </div>
         )}
         <ActionError />
@@ -112,7 +121,7 @@ export default async function ReviewPage({ params, searchParams }: Props) {
                   {section.fields.map((def) => (
                     <FieldRow key={def.path} def={def} value={getPath(sub.data, def.path)} className={def.path === "operations.class_code" ? classes.get(String(getPath(sub.data, def.path))) : undefined}
                       original={getPath(ex.submission, def.path)} meta={ex.fields[def.path]}
-                      corrected={sub.corrected_fields.includes(def.path)} conflicted={conflicts.has(def.path)}
+                      corrected={sub.corrected_fields.includes(def.path)} confirmed={confirmed[def.path]} conflicted={conflicts.has(def.path)}
                       editable={editable} docType={docTypes.get(ex.fields[def.path]?.source_document ?? "")?.doc_type} />
                   ))}
                 </div>
@@ -123,26 +132,63 @@ export default async function ReviewPage({ params, searchParams }: Props) {
               <h2 className="border-b border-slate-100 px-4 py-2 text-xs font-medium uppercase tracking-wide text-slate-500">Loss history</h2>
               <table className="w-full text-sm">
                 {/* UX-013: a header row over the dates and dollars. */}
-                {sub.data.loss_history.length > 0 && (
+                {(losses.length > 0 || editable) && (
                   <thead className="text-left text-xs text-slate-500">
                     <tr>
                       <th scope="col" className="px-4 py-2 font-medium">Date</th><th scope="col" className="px-4 py-2 font-medium">Description</th>
                       <th scope="col" className="px-4 py-2 text-right font-medium">Incurred</th><th scope="col" className="px-4 py-2 font-medium">Status</th>
+                      {editable && <th scope="col" className="px-4 py-2 font-medium"><span className="sr-only">Remove</span></th>}
                     </tr>
                   </thead>
                 )}
                 <tbody>
-                  {sub.data.loss_history.map((l, i) => (
-                    <tr key={i} className="border-t border-slate-100">
-                      <td className="whitespace-nowrap px-4 py-2 tabular-nums text-slate-500">{dateText(l.date)}</td>
-                      <td className="px-4 py-2">{l.description}</td>
-                      <td className="px-4 py-2 text-right tabular-nums">${l.incurred.toLocaleString("en-US")}</td>
-                      <td className="px-4 py-2"><span className={isOpenLoss(l.status) ? "font-medium text-rose-700" : "text-slate-500"}>{l.status}</span></td>
+                  {losses.map((l, i) => {
+                    const was = asRead(l);
+                    const day = dateText(l.date);
+                    return (
+                      <tr key={i} className="border-t border-slate-100 align-top">
+                        <td className="whitespace-nowrap px-4 py-2 tabular-nums text-slate-500">{day}</td>
+                        <td className="px-4 py-2">{l.description}
+                          {/* UX-058: what a correction changed stays visible beside the corrected row. */}
+                          {!was ? <span className="block text-[11px] text-indigo-600">Added by underwriter</span>
+                            : (was.incurred !== l.incurred || was.status !== l.status) && <span className="block text-[11px] text-indigo-600">Corrected · read as {moneyExact(was.incurred)} {was.status}</span>}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums">
+                          {editable ? <>
+                            <ActionInput name={`loss.${i}.incurred`} saved={String(l.incurred)} inputMode="numeric" pattern="[0-9$, ]*" title="Digits; $ and , are fine" aria-label={`Incurred, loss of ${day}`}
+                              className="w-28 rounded border px-2 py-1 text-right text-sm tabular-nums" />
+                            <FieldMessage name={`loss.${i}.incurred`} />
+                          </> : moneyExact(l.incurred)}
+                        </td>
+                        <td className="px-4 py-2">
+                          {editable ? (
+                            <ActionSelect name={`loss.${i}.status`} saved={l.status} aria-label={`Status, loss of ${day}`} className="rounded border px-2 py-1 text-sm">
+                              {[...new Set([l.status, ...LOSS_STATUSES])].map((s) => <option key={s}>{s}</option>)}
+                            </ActionSelect>
+                          ) : <span className={isOpenLoss(l.status) ? "font-medium text-rose-700" : "text-slate-500"}>{l.status}</span>}
+                        </td>
+                        {editable && <td className="whitespace-nowrap px-4 py-2 text-xs text-slate-600"><label className="flex items-center gap-1"><ActionCheckbox name={`loss.${i}.remove`} aria-label={`Remove the loss of ${day}`} /> Remove</label></td>}
+                      </tr>
+                    );
+                  })}
+                  {!losses.length && <tr><td colSpan={editable ? 5 : 4} className="px-4 py-3 text-slate-500">{unreadDocuments ? `No losses read; ${plural(unreadDocuments, "document")} ${unreadDocuments === 1 ? "was" : "were"} not read.` : "No losses reported."}</td></tr>}
+                  {editable && (
+                    // UX-058: a loss the documents missed. Left blank, nothing is added.
+                    <tr className="border-t border-slate-100 bg-slate-50/60 align-top">
+                      <td className="px-4 py-2"><ActionInput type="date" name="loss.new.date" saved="" aria-label="Add a loss: date" className="w-36 rounded border px-2 py-1 text-sm" /><FieldMessage name="loss.new.date" /></td>
+                      <td className="px-4 py-2"><ActionInput name="loss.new.description" saved="" placeholder="Add a loss: what happened" aria-label="Add a loss: description" className="w-full rounded border px-2 py-1 text-sm" /><FieldMessage name="loss.new.description" /></td>
+                      <td className="px-4 py-2 text-right"><ActionInput name="loss.new.incurred" saved="" inputMode="numeric" pattern="[0-9$, ]*" placeholder="0" aria-label="Add a loss: incurred" className="w-28 rounded border px-2 py-1 text-right text-sm tabular-nums" /><FieldMessage name="loss.new.incurred" /></td>
+                      <td className="px-4 py-2">
+                        <ActionSelect name="loss.new.status" saved="Open" aria-label="Add a loss: status" className="rounded border px-2 py-1 text-sm">
+                          {LOSS_STATUSES.map((s) => <option key={s}>{s}</option>)}
+                        </ActionSelect>
+                      </td>
+                      <td />
                     </tr>
-                  ))}
-                  {!sub.data.loss_history.length && <tr><td className="px-4 py-3 text-slate-500">{unreadDocuments ? `No losses read; ${plural(unreadDocuments, "document")} ${unreadDocuments === 1 ? "was" : "were"} not read.` : "No losses reported."}</td></tr>}
+                  )}
                 </tbody>
               </table>
+              {editable && <p className="border-t border-slate-100 px-4 py-2 text-xs text-slate-500">Correct an amount or status, remove a row read in error, or add a loss the documents missed. Saved with the form; the history keeps both versions.</p>}
             </section>
           </ActionForm>
 
@@ -191,8 +237,8 @@ export default async function ReviewPage({ params, searchParams }: Props) {
               </div>
             )}
             {!declined && !bound && (
-              <ReasonForm action={declineAction.bind(null, id)} summary="Decline this file…" reasons={DECLINE_REASONS} submitLabel="Decline file" pending="Declining…"
-                confirmText={`Decline ${sub.reference}? It leaves your desk and stays searchable with its history.`} />
+              <ReasonForm action={declineAction.bind(null, id, "intake")} summary="Decline this file…" reasons={DECLINE_REASONS} submitLabel="Decline file" pending="Declining…"
+                confirmText={declineConfirmText(sub, quotes[0])} />
             )}
 
             <Panel title="Documents">
@@ -268,7 +314,7 @@ function Panel({ title, children }: { title: string; children: React.ReactNode }
 
 type FieldRowProps = {
   def: FieldDef; value: Value; original: Value; meta?: FieldMeta;
-  corrected: boolean; conflicted: boolean; editable: boolean; docType?: string;
+  corrected: boolean; confirmed?: { by: string; at: string }; conflicted: boolean; editable: boolean; docType?: string;
   className?: string;   // the class code's name, under its value (UX-077)
 };
 
@@ -288,9 +334,11 @@ function constraints(type: FieldDef["type"]): React.InputHTMLAttributes<HTMLInpu
   }
 }
 
-function FieldRow({ def, value, original, meta, corrected, conflicted, editable, docType, className }: FieldRowProps) {
-  const reason = openAttention(def.path, value, meta, conflicted, corrected);
-  const tone = reason === "Required for rating" ? "border-l-rose-400" : corrected ? "border-l-indigo-400" : reason ? "border-l-amber-400" : "border-l-transparent";
+function FieldRow({ def, value, original, meta, corrected, confirmed, conflicted, editable, docType, className }: FieldRowProps) {
+  const doubt = openAttention(def.path, value, meta, conflicted, corrected);
+  // UX-088: a confirmed value settles its doubt like a correction; a missing rating field still needs filling.
+  const reason = confirmed && doubt !== "Required for rating" ? null : doubt;
+  const tone = reason === "Required for rating" ? "border-l-rose-400" : corrected ? "border-l-indigo-400" : confirmed ? "border-l-emerald-400" : reason ? "border-l-amber-400" : "border-l-transparent";
   const inputClass = "w-full scroll-mt-24 rounded border px-2 py-1 text-sm";   // UX-075: a jump isn't hidden behind the sticky bar
   const saved = toInput(def.type, value);
   return (
@@ -340,6 +388,11 @@ function FieldRow({ def, value, original, meta, corrected, conflicted, editable,
         {meta && !corrected && <ConfidencePill meta={meta} />}
         {meta?.basis === "inferred" && !corrected && <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">inferred</span>}
         {reason && reason !== "Inferred, not stated" && <span className={reason === "Required for rating" ? "text-rose-700" : "text-amber-700"}>{reason}</span>}
+        {confirmed && !corrected && <span className="text-emerald-700">Confirmed by {confirmed.by}</span>}
+        {/* UX-088: checked and right as read, without retyping it. Saved with the form. */}
+        {editable && reason && reason !== "Required for rating" && (
+          <label className="flex w-full items-center gap-1 text-slate-600"><ActionCheckbox name={`confirm.${def.path}`} /> Looks right</label>
+        )}
       </div>
     </div>
   );

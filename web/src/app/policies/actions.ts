@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { markSubjectivityReceived, nonRenewPolicy, reverseNonRenewal } from "@/lib/file-closure";
+import { markSubjectivityReceived, nonRenewPolicy, reopenSubjectivity, reverseNonRenewal } from "@/lib/file-closure";
 import { startRenewal } from "@/lib/renewals";
 import { currentUser } from "@/lib/user";
 
@@ -50,4 +50,10 @@ export async function reverseNonRenewalAction(source: "book" | "desktop", id: st
 export async function markReceivedAction(id: string, index: number) {
   const actor = await currentUser();
   await onPolicy(`/policies/${id}`, () => markSubjectivityReceived(id, index, actor), "Marked received");
+}
+
+/** Undo a receipt marked by mistake (UX-084). */
+export async function undoReceivedAction(id: string, index: number) {
+  const actor = await currentUser();
+  await onPolicy(`/policies/${id}`, () => reopenSubjectivity(id, index, actor), "Back to open, with its due date");
 }

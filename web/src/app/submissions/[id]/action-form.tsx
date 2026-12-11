@@ -98,6 +98,25 @@ export function useFieldValue(name: string, saved: string): string {
   return c?.state.values?.[name] ?? saved;
 }
 
+/** What a field holds right now, as typed, for a hint that follows the input before it is saved (UX-091). */
+export function useLiveValue(name: string, saved: string): string {
+  const c = useCtx();
+  const start = c?.state.values?.[name] ?? saved;
+  const [typed, setTyped] = useState<{ from: string; value: string } | null>(null);
+  useEffect(() => {
+    const form = c ? document.getElementById(c.formId) : null;
+    if (!form) return;
+    const onInput = (e: Event) => {
+      const t = e.target as HTMLInputElement;
+      if (t.name === name) setTyped({ from: start, value: t.value });
+    };
+    form.addEventListener("input", onInput);
+    return () => form.removeEventListener("input", onInput);
+  }, [c, name, start]);
+  // What was typed counts until the saved value changes under it (a save, a reload); then the saved one does.
+  return typed && typed.from === start ? typed.value : start;
+}
+
 /** The input's class when its value was rejected. */
 export function useFieldInvalid(name: string): boolean {
   const c = useCtx();
@@ -140,6 +159,12 @@ export function ActionSelect({ name, saved, className = "", children, ...rest }:
   const value = useFieldValue(name, saved);
   const bad = useFieldInvalid(name);
   return <select {...rest} name={name} defaultValue={value} aria-invalid={bad || undefined} className={`${className} ${invalidClass(bad)}`}>{children}</select>;
+}
+
+/** A checkbox that comes back ticked after a rejected submit (UX-058 Remove, UX-088 Looks right). */
+export function ActionCheckbox({ name, ...rest }: { name: string } & Omit<React.InputHTMLAttributes<HTMLInputElement>, "name" | "type" | "defaultChecked" | "defaultValue">) {
+  const c = useCtx();
+  return <input {...rest} type="checkbox" name={name} defaultChecked={c?.state.values?.[name] === "on"} />;
 }
 
 /** UX-021 / UX-032: "Unsaved changes" next to the Save button, from the same dirty state that holds

@@ -15,6 +15,11 @@ export const metadata: Metadata = { title: "Policies" };   // UX-010
 
 type Params = { underwriter?: string; in_force?: string; new_business?: string; open?: string };
 
+const policiesHref = ({ open, underwriter }: { open: boolean; underwriter: string | null }) => {
+  const q = new URLSearchParams({ ...(underwriter ? { underwriter } : {}), ...(open ? { open: "1" } : {}) });
+  return q.size ? `/policies?${q}` : "/policies";
+};
+
 /**
  * Bound policies. `?underwriter=<name>` keeps those from that underwriter's submissions; `&in_force=1` only those in force today;
  * `&new_business=1` the desk's New business tile: unexpired and not renewals.
@@ -40,9 +45,10 @@ export default async function PoliciesPage({ searchParams }: { searchParams: Pro
       <p className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
         <span>{policies.length} polic{policies.length === 1 ? "y" : "ies"} · newest first</span>
         <span className="flex flex-wrap gap-1">
+          {/* UX-091: Open subjectivities and Mine combine, so "my open items" is two clicks; each pill toggles itself. */}
           <Link href="/policies" className={pillClass(!openOnly && !underwriter && !inForce && !newBusiness)}>All</Link>
-          <Link href="/policies?open=1" className={pillClass(openOnly && !underwriter)}>Open subjectivities</Link>
-          <Link href={`/policies?underwriter=${encodeURIComponent(me)}`} className={pillClass(mine && !openOnly && !inForce && !newBusiness)}>Mine</Link>
+          <Link href={policiesHref({ open: !openOnly, underwriter })} aria-pressed={openOnly} className={pillClass(openOnly)}>Open subjectivities</Link>
+          <Link href={policiesHref({ open: openOnly, underwriter: mine ? null : me })} aria-pressed={mine} className={pillClass(mine && !inForce && !newBusiness)}>Mine</Link>
         </span>
       </p>
       {(underwriter || inForce || newBusiness) && (

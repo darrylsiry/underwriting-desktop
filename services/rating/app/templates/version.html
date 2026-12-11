@@ -105,7 +105,7 @@
           onsubmit="return confirm('Discard draft {{ version.label }}? It leaves the list, and the audit keeps it.') && pending(this, 'Discarding…')">
       <label style="flex:1">Reason <input name="reason" required placeholder="e.g. Superseded by the Q3 review"></label>
       {% if not signed_in %}<label>Your name <input name="actor" value="{{ actor }}" required size="14"></label>{% endif %}
-      <button>Discard draft</button>
+      <button class="secondary">Discard draft</button>{# UX-091: not the primary action's look #}
     </form>
     <script>
       // UX-076: leaving with an unsaved edit asks first; saving doesn't.

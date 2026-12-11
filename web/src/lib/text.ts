@@ -1,3 +1,6 @@
+/** A stored status as a reader says it: `not_taken` → `not taken`, `non_renewed` → `non-renewed` (UX-096). */
+export const statusText = (status: string): string => (status === "non_renewed" ? "non-renewed" : status.replaceAll("_", " "));
+
 /** UX-031 / UX-041: `1 referral`, `2 referrals`, never `referral(s)`. */
 export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 

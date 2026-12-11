@@ -7,6 +7,8 @@ import { submissionStagesById } from "@/lib/dashboard";
 import { firstParams, type RawParams } from "@/lib/http";
 import { directHit, search } from "@/lib/search";
 import { parseQuery } from "@/lib/search-terms";
+import { quoteState } from "@/lib/bind-rules";
+import { todayIso } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
 
@@ -27,6 +29,7 @@ export default async function SearchPage({ searchParams }: Props) {
   // A full reference (SUB-0003, Q-2026-0001 v2, GL-26-00001) goes straight to the record.
   const hit = query && results && !all ? directHit(query, results) : null;
   if (hit) redirect(hit);
+  const today = todayIso();
   const total = results ? results.insureds.length + results.submissions.length + results.quotes.length + results.policies.length + results.bookPolicies.length : 0;
 
   return (
@@ -68,7 +71,7 @@ export default async function SearchPage({ searchParams }: Props) {
                   <span className="whitespace-nowrap font-mono text-xs">{x.quote_number} v{x.version}</span>
                   <span>{x.insured_name}</span>
                   <span className="ml-auto tabular-nums">{money(x.total)}</span>
-                  <Pill status={x.status} />
+                  <Pill status={quoteState(x, today)} />{/* UX-054 */}
                 </Link>
               ))}
               {!results.quotes.length && <Empty>No quotes</Empty>}
@@ -79,7 +82,7 @@ export default async function SearchPage({ searchParams }: Props) {
                   <span className="font-mono text-xs">{p.policy_number}</span>
                   <span>{p.insured_name}</span>
                   <span className="ml-auto text-xs text-slate-500">eff. {whenDate(p.effective_date)}</span>{/* UX-025 */}
-                  <span className="tabular-nums">{money(p.total)}</span>
+                  <span className="tabular-nums" title="Premium">{money(p.premium)}</span>{/* UX-096: premium for both kinds of policy */}
                 </Link>
               ))}
               {results.bookPolicies.map((p) => (

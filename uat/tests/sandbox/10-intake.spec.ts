@@ -36,7 +36,7 @@ test.describe.serial("intake", () => {
     await page.locator('[id="producer.phone"]').fill("(512) 555-0199");
     await page.getByRole("button", { name: "Save corrections" }).click();
     await expectMessage(page, /Saved \d+ corrections?/);
-    await page.getByRole("button", { name: "Save & accept intake" }).click();
+    await page.getByRole("button", { name: "Save & accept intake" }).first().click();
     await expectMessage(page, "Intake accepted. The submission is ready for underwriting.");
     await expect(page.getByRole("link", { name: "Open underwriting workbench →" })).toBeVisible();
     await expect(page.getByRole("link", { name: "customer record" })).toBeVisible();
@@ -75,12 +75,12 @@ test.describe.serial("intake", () => {
     await page.locator('[id="applicant.name"]').fill("");
     await page.locator('[id="applicant.city"]').fill("UAT City");
     await page.locator('[id="applicant.name"]').evaluate((el) => el.removeAttribute("required"));
-    await page.getByRole("button", { name: "Save & accept intake" }).click();
+    await page.getByRole("button", { name: "Save & accept intake" }).first().click();
     await expect(page.getByRole("alert").first()).toContainText(/named insured|Fill in/);
     await expect(page.locator('[id="applicant.city"]')).toHaveValue("UAT City");
     // Put it right and accept, so later flows have a second accepted file.
     await page.locator('[id="applicant.name"]').fill("Empire Builders GC (UAT)");
-    await page.getByRole("button", { name: "Save & accept intake" }).click();
+    await page.getByRole("button", { name: "Save & accept intake" }).first().click();
     await expectMessage(page, /Intake accepted/);
   });
 

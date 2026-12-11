@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { DaysChip, money, whenDate } from "@/components/ui";
-import { LOSS_RATIO_BASIS, dueWithin, lossRatio } from "@/lib/book-metrics";
+import { LOSSES_HEADING, LOSS_RATIO_BASIS, LR_NOTE, dueWithin, lossRatio } from "@/lib/book-metrics";
 import { daysUntil, loadDashboard, plural, RENEWAL_WINDOW_DAYS, type BookPolicy } from "@/lib/dashboard";
 import { currentUser } from "@/lib/user";
 
@@ -72,7 +72,7 @@ export default async function BookPage({ searchParams }: { searchParams: Promise
               <tr className="border-b border-slate-100">
                 <th className="px-4 py-2">Expires</th><th className="px-4 py-2">Insured</th><th className="px-4 py-2">Class</th>
                 <th className="px-4 py-2">States</th><th className="px-4 py-2">Producer</th><th className="px-4 py-2">Effective</th>
-                <th className="px-4 py-2 text-right">Premium</th><th className="px-4 py-2">Losses (5 yr)</th><th className="px-4 py-2">Renewal</th>
+                <th className="px-4 py-2 text-right">Premium</th><th className="px-4 py-2">{LOSSES_HEADING}</th><th className="px-4 py-2">Renewal</th>
               </tr>
             </thead>
             <tbody>
@@ -98,6 +98,7 @@ export default async function BookPage({ searchParams }: { searchParams: Promise
                     <td className="px-4 py-2 text-xs">
                       {x.renewal_status === "in_progress" ? <span className="whitespace-nowrap rounded bg-indigo-50 px-1.5 py-0.5 text-indigo-700">In progress</span>
                         : x.renewal_status === "renewed" ? <span className="whitespace-nowrap rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">Renewed</span>
+                        : x.renewal_status === "non_renewed" ? <span className="whitespace-nowrap rounded bg-rose-50 px-1.5 py-0.5 text-rose-700">Non-renewed</span>/* UX-085: a decision, not forgotten work */
                         : <span className="whitespace-nowrap text-slate-500">Not started</span>}
                     </td>
                   </tr>
@@ -108,8 +109,9 @@ export default async function BookPage({ searchParams }: { searchParams: Promise
           </table>
         </div>
         {rows.length > 0 && (
-          <p className="border-t border-slate-100 px-4 py-2 text-right text-sm font-semibold tabular-nums">
-            {rows.length} polic{rows.length === 1 ? "y" : "ies"} · {money(premium)} premium{losses ? ` · ${money(incurred)} incurred` : ""}
+          <p className="flex flex-wrap items-baseline gap-x-3 border-t border-slate-100 px-4 py-2 text-sm">
+            <span className="text-xs text-slate-500">{LR_NOTE}</span>{/* UX-087 */}
+            <span className="ml-auto font-semibold tabular-nums">{rows.length} polic{rows.length === 1 ? "y" : "ies"} · {money(premium)} premium{losses ? ` · ${money(incurred)} incurred` : ""}</span>
           </p>
         )}
       </section>

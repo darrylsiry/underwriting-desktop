@@ -8,8 +8,8 @@ import type { ExpiringPolicy } from "./renewal-compare";
 import { INGESTION_SERVICE_URL } from "./services";
 import { ServiceError, describeServiceError, errorDetailOf } from "./service-errors";
 import {
-  FIELD_DEFS, fromInput, getPath, missingForRating, normalizeFein, sameValue, setPath, wrongStatus,
-  type Extraction, type SubmissionData, type Value, fieldLabel } from "./submission";
+  FIELD_DEFS, fieldValueText, fromInput, getPath, isEmpty, lossesFromForm, missingForRating, normalizeFein, sameValue, setPath, wrongStatus,
+  type Confirmations, type Extraction, type SubmissionData, type Value, fieldLabel } from "./submission";
 import { INPUT_DEFS, inputsFromSubmission, type RatingInputs } from "./worksheet.ts";
 
 export { missingForRating };
@@ -23,6 +23,7 @@ export type SubmissionRow = {
   data: SubmissionData;
   extraction: Extraction;
   corrected_fields: string[];
+  confirmed_fields: Confirmations;   // flagged values the underwriter checked and found right (UX-088)
   insured_id: string | null;
   received_by: string;
   received_at: Date;
@@ -173,7 +174,8 @@ export function dataFingerprint(data: SubmissionData): string {
 }
 
 /**
- * Apply the underwriter's edits; each changed field is audited with before/after. Returns how many changed.
+ * Apply the underwriter's edits; each changed field is audited with before/after, and the loss rows as one change (UX-058).
+ * Returns how many fields and loss rows changed.
  * `fingerprint` is the data the form showed: if someone saved since, refuse rather than revert their edits.
  */
 export async function saveReview(id: string, inputs: Record<string, string>, actor: string, fingerprint?: string): Promise<number> {
@@ -192,8 +194,10 @@ export async function saveReview(id: string, inputs: Record<string, string>, act
         changes.push({ path: def.path, before, after });
       }
     }
-    if (changes.length) {
-      const corrected = [...new Set([...sub.corrected_fields, ...changes.map((c) => c.path)])];
+    const losses = lossesFromForm(data.loss_history ?? [], inputs);
+    if (losses.changes.length) data.loss_history = losses.rows;
+    if (changes.length || losses.changes.length) {
+      const corrected = [...new Set([...sub.corrected_fields, ...changes.map((c) => c.path), ...(losses.changes.length ? ["loss_history"] : [])])];
       await client.query(
         `UPDATE submissions SET data = $2, corrected_fields = $3, applicant_name = $4
          WHERE id = $1 AND status = 'needs_review'`,
@@ -213,10 +217,57 @@ export async function saveReview(id: string, inputs: Record<string, string>, act
           summary: `${sub.reference}: ${c.label} changed by an intake correction`, before: { [c.key]: c.before }, after: { [c.key]: c.after },
           correlationId,
         })),
+        // Both histories whole, so the history and a quote's facts at issue can read either side (UX-058, UX-094).
+        ...(losses.changes.length ? [{
+          actor, action: "submission.losses_corrected", entityType: "submission" as const, entityId: id,
+          summary: `${sub.reference}: loss history corrected (${losses.changes.join("; ")})`,
+          before: { loss_history: sub.data.loss_history ?? [] }, after: { loss_history: losses.rows }, correlationId,
+        }] : []),
       );
     }
-    return changes.length;
+    return changes.length + losses.changes.length;
   });
+}
+
+/**
+ * The underwriter checked flagged values and found them right (UX-088). Each settles its doubt the way a correction does,
+ * with who and when on the file and an audit row. Paths that aren't fields, or are confirmed already, are skipped.
+ * Works in review and on an accepted file (the workbench's assumed inputs). Returns how many were confirmed.
+ */
+export async function confirmFields(id: string, paths: string[], actor: string): Promise<number> {
+  const known = new Set(FIELD_DEFS.map((d) => d.path));
+  const wanted = [...new Set(paths)].filter((p) => known.has(p));
+  if (!wanted.length) return 0;
+  const client = await customerDb.connect();
+  try {
+    await client.query("BEGIN");
+    const sub = (await client.query<SubmissionRow>("SELECT * FROM submissions WHERE id = $1 FOR UPDATE", [id])).rows[0];
+    if (!sub) throw new Error("Submission not found");
+    if (sub.status === "declined") throw new Error(wrongStatus(sub.reference, sub.status, "needs_review"));
+    const fresh = wanted.filter((p) => !(p in (sub.confirmed_fields ?? {})));
+    if (fresh.length) {
+      const at = new Date().toISOString();
+      const next: Confirmations = { ...sub.confirmed_fields, ...Object.fromEntries(fresh.map((p) => [p, { by: actor, at }])) };
+      await client.query("UPDATE submissions SET confirmed_fields = $2 WHERE id = $1", [id, next]);
+      const correlationId = crypto.randomUUID();
+      // Before COMMIT, as every intake change is audited (CR-144).
+      await audit(...fresh.map((p) => ({
+        actor, action: "submission.field_confirmed", entityType: "submission" as const, entityId: id,
+        // An assumed input has no value on the file: what was confirmed is the worksheet's assumption (UX-077).
+        summary: isEmpty(getPath(sub.data, p))
+          ? `${sub.reference}: ${fieldLabel(p)} confirmed with the broker as rated (not stated on the submission)`
+          : `${sub.reference}: ${fieldLabel(p)} confirmed as ${fieldValueText(p, getPath(sub.data, p))}`,
+        after: { [p]: getPath(sub.data, p) }, correlationId,
+      })));
+    }
+    await client.query("COMMIT");
+    return fresh.length;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 const sameInput = (key: keyof RatingInputs, a: unknown, b: unknown) =>

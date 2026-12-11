@@ -2,7 +2,7 @@ import { money as usd, moneyShort as usdShort } from "@/lib/format";
 import Link from "next/link";
 import { Suspense } from "react";
 import { DaysChip, when, whenDate } from "@/components/ui";
-import { lossRatio } from "@/lib/book-metrics";
+import { LOSSES_HEADING, LR_NOTE, lossRatio } from "@/lib/book-metrics";
 import { daysUntil, loadDashboard, plural, RENEWAL_WINDOW_DAYS, type Task } from "@/lib/dashboard";
 import { systemHealth } from "@/lib/health";
 import { iso } from "@/lib/time";
@@ -183,7 +183,7 @@ export default async function Home() {
               <tr className="border-b border-slate-100">
                 <th className="px-4 py-2">Expires</th><th className="px-4 py-2">Insured</th><th className="px-4 py-2">Class</th>
                 <th className="px-4 py-2">States</th><th className="px-4 py-2">Producer</th><th className="px-4 py-2 text-right">Premium</th>
-                <th className="px-4 py-2">Losses (5 yr)</th><th className="px-4 py-2">Renewal</th>
+                <th className="px-4 py-2">{LOSSES_HEADING}</th><th className="px-4 py-2">Renewal</th>
               </tr>
             </thead>
             <tbody>
@@ -212,6 +212,7 @@ export default async function Home() {
             </tbody>
           </table>
         </div>
+        {d.renewals.some((p) => p.claims) && <p className="border-t border-slate-100 px-4 py-2 text-xs text-slate-500">{LR_NOTE}</p>/* UX-087 */}
       </section>
 
       <div className="mt-6 grid gap-6 lg:grid-cols-3">

@@ -1,7 +1,7 @@
 // Quote terms that don't need the database: suggested subjectivities and dates.
 // Pure module (type-only imports) so node:test can load it.
 import { ROOFING_CLASSES, lossRunYears, type Flag } from "./referrals.ts";   // .ts so node:test can load this pure module too
-import { isIsoDate, type SubmissionData } from "./submission.ts";
+import { isIsoDate, type Loss, type SubmissionData, type Value } from "./submission.ts";
 import { whenDate } from "./time.ts";
 import type { RatingInputs } from "./worksheet";
 
@@ -27,6 +27,45 @@ export function suggestedSubjectivities(flags: Flag[], data: SubmissionData): st
   const missing = (["street", "zip", "fein"] as const).filter((k) => !String(data.applicant?.[k] ?? "").trim());
   if (missing.length) out.push(`Complete named insured details (${missing.join(", ").replace("fein", "FEIN")})`);
   return out;
+}
+
+/** The suggestions for a new quote on this kind of file: a renewal asks for its renewal application instead. */
+export function suggestedFor(kind: "new" | "renewal", flags: Flag[], data: SubmissionData): string[] {
+  const out = suggestedSubjectivities(flags, data);
+  return kind === "renewal" ? ["Signed renewal application or no-change confirmation", ...out.slice(1)] : out;
+}
+
+/**
+ * A revised quote's subjectivities (UX-094): the last version's lines as the underwriter left them, plus what today's
+ * facts suggest that the facts frozen on that version didn't. A line removed on purpose isn't new, so it stays removed.
+ */
+export function revisedSubjectivities(last: string[], now: string[], then: string[]): { lines: string[]; added: string[] } {
+  const added = now.filter((s) => !then.includes(s) && !last.includes(s));
+  return { lines: [...last, ...added], added };
+}
+
+type TrailEvent = { action: string; occurred_at: Date; before: unknown };
+
+/** The intake as it stood when a quote was issued: each correction made since is undone from its audit row (UX-094). */
+export function dataAtIssue(data: SubmissionData, trail: TrailEvent[], issuedAt: Date): SubmissionData {
+  const then = structuredClone(data);
+  const undone = new Set<string>();
+  // Oldest first: the first correction after the quote holds, as its before, the value the quote saw.
+  const since = trail.filter((e) => e.occurred_at > issuedAt && !!e.before && typeof e.before === "object").sort((a, b) => +a.occurred_at - +b.occurred_at);
+  for (const e of since) {
+    for (const [path, value] of Object.entries(e.before as object)) {
+      if (undone.has(path)) continue;
+      if (e.action === "submission.field_corrected" && path.includes(".")) {
+        const [section, name] = path.split(".");
+        then[section] = { ...(then[section] as Record<string, Value> | undefined), [name]: value as Value };
+        undone.add(path);
+      } else if (e.action === "submission.losses_corrected" && path === "loss_history") {
+        then.loss_history = value as Loss[];
+        undone.add(path);
+      }
+    }
+  }
+  return then;
 }
 
 export function addDays(isoDate: string, days: number): string {

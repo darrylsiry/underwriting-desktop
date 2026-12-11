@@ -4,6 +4,7 @@ import { cache } from "react";
 import { StageChip } from "@/components/stage-chip";
 import { policyPeriodState } from "@/lib/book-metrics";
 import { todayIso } from "@/lib/time";
+import { quoteState } from "@/lib/bind-rules";
 import { Empty, Pill, RowLink, Section, money, when, whenDate } from "@/components/ui";
 import { submissionStagesById } from "@/lib/dashboard";
 import { getInsured, policiesForInsured, quotesForInsured, submissionsForInsured } from "@/lib/insureds";
@@ -73,7 +74,7 @@ export default async function InsuredPage({ params }: { params: Promise<{ id: st
               <tr key={q.id} className={`border-t border-slate-100 ${q.status === "superseded" ? "text-slate-500" : ""}`}>
                 <td className="px-4 py-2 font-mono text-xs"><RowLink href={`/quotes/${q.id}`}>{q.quote_number} v{q.version}</RowLink></td>
                 <td className="px-4 py-2 text-xs">{whenDate(q.effective_date)}</td>
-                <td className="px-4 py-2"><Pill status={q.status} /></td>
+                <td className="px-4 py-2"><Pill status={quoteState(q, todayIso())} />{q.closed && <span className="mt-0.5 block text-xs text-slate-500">{q.closed.reason}</span>/* UX-089 */}</td>
                 <td className="px-4 py-2 text-xs text-slate-500">{when(q.issued_at)}</td>
                 <td className="px-4 py-2 text-right tabular-nums">{money(q.total)}</td>
               </tr>
@@ -88,13 +89,15 @@ export default async function InsuredPage({ params }: { params: Promise<{ id: st
                 <td className="px-4 py-2 font-mono text-xs"><RowLink href={`/submissions/${s.id}`}>{s.reference}</RowLink></td>
                 <td className="px-4 py-2 text-xs">class {s.class_code ?? "—"}</td>
                 <td className="px-4 py-2 text-xs">{s.receipts ? `${money(s.receipts)} receipts` : ""}</td>
-                <td className="px-4 py-2">{stages.get(s.id) ? <StageChip stage={stages.get(s.id)!} /> : <Pill status={s.status} />}</td>
+                <td className="px-4 py-2">{stages.get(s.id) ? <StageChip stage={stages.get(s.id)!} /> : <Pill status={s.status} />}
+                  {s.decline && <span className="mt-0.5 block text-xs text-slate-500">{s.decline.reason}</span>/* UX-089 */}</td>
                 <td className="px-4 py-2 text-xs text-slate-500">{when(s.received_at)}</td>
                 {/* UX-034: the next step follows the stage: review, work, or open the policy it became. */}
                 <td className="px-4 py-2 text-right text-xs">{(() => {
                   const st = stages.get(s.id);
                   if (st?.key === "bound" && st.href) return <RowLink href={st.href}>Policy →</RowLink>;
                   if (st?.key === "review" || s.status === "needs_review") return <RowLink href={`/submissions/${s.id}`}>Review →</RowLink>;
+                  if (s.status === "declined") return <RowLink href={`/submissions/${s.id}`}>Intake →</RowLink>;   // UX-091: as Submissions does
                   return <RowLink href={`/submissions/${s.id}/workbench`}>Workbench →</RowLink>;
                 })()}</td>
               </tr>

@@ -266,8 +266,8 @@ export async function renewalOfPolicy(renewalSubmissionId: string | null) {
   const sub = (await customerDb.query<SubmissionRow>("SELECT * FROM submissions WHERE id = $1", [renewalSubmissionId])).rows[0];
   if (!sub) return null;
   const [quotes, policies] = await Promise.all([
-    policyDb.query<{ id: string; quote_number: string; version: number; status: string; total: string; issued_at: Date; has_memo: boolean }>(
-      `SELECT id, quote_number, version, status, total, issued_at, (memo_pdf IS NOT NULL) AS has_memo
+    policyDb.query<{ id: string; quote_number: string; version: number; status: string; valid_until: string; total: string; issued_at: Date; has_memo: boolean }>(
+      `SELECT id, quote_number, version, status, valid_until::text, total, issued_at, (memo_pdf IS NOT NULL) AS has_memo
        FROM quotes WHERE submission_id = $1 ORDER BY version DESC`, [sub.id]),
     policyDb.query<{ id: string; policy_number: string; total: string; effective_date: string; expiration_date: string }>(
       `SELECT id, policy_number, total, effective_date::text, expiration_date::text FROM policies WHERE submission_id = $1`, [sub.id]),

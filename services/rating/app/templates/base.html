@@ -55,6 +55,7 @@
     .badge.active { background: #d1fae5; color: var(--ok); }
     .badge.draft { background: #fef3c7; color: var(--warn); }
     .badge.retired { background: #f1f5f9; color: var(--muted); }
+    .badge.discarded { background: #f1f5f9; color: var(--muted); text-decoration: line-through; }
     .flash { padding: 10px 14px; border-radius: 6px; margin-bottom: 16px; }
     .flash.ok { background: #ecfdf5; color: var(--ok); }
     .flash.err { background: #fff1f2; color: var(--bad); }
@@ -103,8 +104,8 @@
   </header>
   {% endif %}
   <main>
-    {% if msg %}<div class="flash ok">{{ msg }}</div>{% endif %}
-    {% if error %}<div class="flash err">{{ error }}</div>{% endif %}
+    {% if msg %}<div class="flash ok" role="status">{{ msg }}</div>{% endif %}
+    {% if error %}<div class="flash err" role="alert">{{ error }}</div>{% endif %}
     {% block content %}{% endblock %}
   </main>
   <script>
@@ -115,6 +116,13 @@
       if (b) { b.dataset.label = b.textContent; b.textContent = label; b.disabled = true; b.setAttribute("aria-busy", "true"); }
       return true;
     }
+    // UX-096: a result is shown once. Drop it from the address so a reload days later can't repeat "Activated…".
+    (function () {
+      var url = new URL(window.location.href);
+      if (!url.searchParams.has("msg") && !url.searchParams.has("error")) return;
+      url.searchParams.delete("msg"); url.searchParams.delete("error");
+      window.history.replaceState(window.history.state, "", url);
+    })();
     // Coming back to the page from the browser cache: put the buttons back.
     window.addEventListener("pageshow", function (e) {
       if (!e.persisted) return;

@@ -10,6 +10,10 @@ import { missingForRating, type SubmissionRow } from "./submissions";
 import { closedByDecline, stageOf, type Stage } from "./stage";
 import { todayIso, whenDate } from "./time";
 import { readiness, recentRateVersion, type WorksheetRow } from "./worksheets";
+import { quoteDrift } from "./renewal-compare";
+import type { RatingInputs, ScheduleItem } from "./worksheet";
+
+type QuoteTerms = { rating_inputs: RatingInputs; schedule: ScheduleItem[]; terms: { insured_address: string[]; producer: string[] } };
 
 // Everything the home page shows for one underwriter. An underwriter owns the submissions they
 // picked up (received_by), and through them the quotes and policies written in the UW Desktop;
@@ -76,9 +80,12 @@ export async function loadDashboard(user: string): Promise<Dashboard> {
               p.premium::float8 AS premium, q.terms, q.rating_inputs->'states' AS states, p.subjectivities,
               p.renewal_status, p.renewal_submission_id, (p.renewed_from IS NOT NULL) AS is_renewal
        FROM policies p JOIN quotes q ON q.id = p.quote_id WHERE p.submission_id = ANY($1)`, [mine]),
+    // The frozen terms only for live quotes: the desk checks those against their file (UX-097).
     policyDb.query<{ id: string; quote_number: string; version: number; status: string; submission_id: string;
-      insured_name: string; valid_until: string; total: number; closed: { reason?: string } | null }>(
-      `SELECT id, quote_number, version, status, submission_id, insured_name, valid_until::text, total::float8 AS total, closed
+      insured_name: string; valid_until: string; total: number; closed: { reason?: string } | null } & Partial<QuoteTerms>>(
+      `SELECT id, quote_number, version, status, submission_id, insured_name, valid_until::text, total::float8 AS total, closed,
+              CASE WHEN status = 'issued' THEN rating_inputs END AS rating_inputs, CASE WHEN status = 'issued' THEN schedule END AS schedule,
+              CASE WHEN status = 'issued' THEN terms END AS terms
        FROM quotes WHERE submission_id = ANY($1)`, [mine]),
     policyDb.query<{ occurred_at: Date; action: string; summary: string }>(
       "SELECT occurred_at, action, summary FROM audit_events WHERE actor = $1 ORDER BY occurred_at DESC, id DESC LIMIT 8", [user]),
@@ -147,6 +154,14 @@ export async function loadDashboard(user: string): Promise<Dashboard> {
     if (fileStatus === "declined") continue;   // nothing to chase on a declined file, should a live quote ever survive one (CR-221)
     const left = daysUntil(q.valid_until, today);
     if (left < -EXPIRED_QUOTE_TASK_DAYS) continue;   // the hit ratio has already counted it as lost
+    // UX-097: corrected since it went out, the quote isn't the one to chase; v2 is the next step, under the file's name now.
+    const file = subById.get(q.submission_id);
+    if (left >= 0 && file?.ws && q.rating_inputs && q.schedule && q.terms
+      && !quoteDrift({ rating_inputs: q.rating_inputs, schedule: q.schedule, insured_name: q.insured_name, terms: q.terms }, file.ws, file).quoteCurrent) {
+      tasks.push({ kind: "quote", title: `Issue revised quote: ${file.applicant_name || file.reference}`,
+        detail: `${q.quote_number} v${q.version} differs from the file · ${file.reference}`, href: `/submissions/${file.id}/workbench`, due: null, urgency: 27 });
+      continue;
+    }
     tasks.push({ kind: "bind", title: `${left < 0 ? "Expired quote" : "Chase bind order"}: ${q.insured_name}`,
       detail: `${q.quote_number} v${q.version} · ${money(q.total)} · ${left < 0 ? `expired ${plural(-left, "day")} ago` : `valid for ${left} more day${left === 1 ? "" : "s"}`}`,
       href: `/quotes/${q.id}`, due: q.valid_until, urgency: Math.max(left, OVERDUE_URGENCY_FLOOR) });

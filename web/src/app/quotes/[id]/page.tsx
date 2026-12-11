@@ -12,6 +12,7 @@ import { ReasonForm } from "@/components/reason-form";
 import { quoteState } from "@/lib/bind-rules";
 import { NOT_TAKEN_REASONS, closureText } from "@/lib/file-closure";
 import { producerOf } from "@/lib/quote-terms";
+import { driftText, liveQuoteDrift } from "@/lib/quote-drift";
 import { todayIso } from "@/lib/time";
 import { closeQuoteAction } from "./actions";
 import { policiesForSubmission } from "@/lib/policies";
@@ -41,6 +42,12 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
   const live = versions.find((v) => v.status !== "superseded");   // UX-043: the version that is actually out
   const r = q.rating;
   const state = quoteState(q, todayIso());   // UX-054
+  // UX-097: a live quote the file has moved on from (a corrected re-accept) says so here, where the desk's task lands.
+  const drift = state === "issued" && !policy && !inReview && file ? await liveQuoteDrift(file, q) : null;
+  const closeForm = (
+    <ReasonForm action={closeQuoteAction.bind(null, q.id)} summary="Close quote as not taken…" reasons={NOT_TAKEN_REASONS} submitLabel="Close quote" pending="Closing…"
+      confirmText={`Close ${q.quote_number} v${q.version} as not taken? It leaves Quotes out and your desk, and counts as lost.`} />
+  );
 
   return (
     <main className="mx-auto max-w-6xl p-8">
@@ -54,10 +61,15 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
         {state === "expired" && !policy && (
           <Link href={`/submissions/${q.submission_id}/workbench`} className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100">Expired {whenDate(q.valid_until)} · Revise on the workbench →</Link>
         )}
+        {/* UX-091: an expired quote's other way forward sits beside the first. */}
+        {state === "expired" && !policy && q.status === "issued" && <div className="basis-full">{closeForm}</div>}
         {state === "issued" && !policy && inReview && (
           <Link href={`/submissions/${q.submission_id}`} className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100">Intake reopened · Finish the review →</Link>
         )}
-        {state === "issued" && !policy && !inReview && (
+        {state === "issued" && !policy && !inReview && drift && (
+          <Link href={`/submissions/${q.submission_id}/workbench`} className="rounded-md border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100">File changed since v{q.version} · Issue v{q.version + 1} on the workbench →</Link>
+        )}
+        {state === "issued" && !policy && !inReview && !drift && (
           <Link href={`/submissions/${q.submission_id}/workbench`} className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-600">Bind on the workbench →</Link>
         )}
         {q.status === "superseded" && live && live.id !== q.id && (
@@ -74,7 +86,12 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
       </p>
 
       <Flash msg={msg} error={error} />
-      {q.closed && <p className="mt-4 rounded border border-slate-200 bg-slate-100 px-3 py-2 text-sm text-slate-800">{closureText("Closed as not taken", q.closed)}. A new version can still be issued from the <RowLink href={`/submissions/${q.submission_id}/workbench`}>workbench</RowLink>.</p>}
+      {drift && <p className="mt-4 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900" role="status">{driftText(drift)} The PDF still prints what v{q.version} was issued with.</p>}
+      {q.closed && <p className="mt-4 rounded border border-slate-200 bg-slate-100 px-3 py-2 text-sm text-slate-800">{closureText("Closed as not taken", q.closed)}.{" "}
+        {/* UX-091: a declined file has to be reopened before anything can be issued on it. */}
+        {file?.status === "declined"
+          ? <><RowLink href={`/submissions/${q.submission_id}`}>Reopen {q.submission_ref}</RowLink> to issue a new version.</>
+          : <>A new version can still be issued from the <RowLink href={`/submissions/${q.submission_id}/workbench`}>workbench</RowLink>.</>}</p>}
 
       <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="space-y-6">
@@ -154,12 +171,7 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
                 </li>
               ))}
             </ul>
-            {q.status === "issued" && !policy && (
-              <div className="border-t border-slate-100 px-4 py-3">
-                <ReasonForm action={closeQuoteAction.bind(null, q.id)} summary="Close as not taken…" reasons={NOT_TAKEN_REASONS} submitLabel="Close quote" pending="Closing…"
-                  confirmText={`Close ${q.quote_number} v${q.version} as not taken? It leaves Quotes out and your desk, and counts as lost.`} />
-              </div>
-            )}
+            {q.status === "issued" && !policy && state !== "expired" && <div className="border-t border-slate-100 px-4 py-3">{closeForm}</div>}
           </Section>
         </aside>
       </div>

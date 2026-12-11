@@ -181,3 +181,32 @@ test("a multi-line field posted back unchanged isn't a correction, and is stored
   assert.equal(fromInput(def, "a\r\nb\rc"), "a\nb\nc");
   assert.ok(!sameValue("a\nb", fromInput(def, "a\r\nchanged")));
 });
+
+test("loss rows from a reopened intake's form: corrections, removals and one new row, each said in words (UX-058)", async () => {
+  const { lossesFromForm, LossInputError } = await import("./submission.ts");
+  const rows = [
+    { date: "2024-03-18", description: "Trip and fall", incurred: 8200, status: "Closed" },
+    { date: "2025-01-09", description: "Water damage", incurred: 40000, status: "Open" },
+  ];
+  assert.deepEqual(lossesFromForm(rows, { "applicant.name": "X" }), { rows, changes: [] }, "a form without loss rows leaves them alone");
+  assert.deepEqual(lossesFromForm(rows, { "loss.0.incurred": "8,200", "loss.0.status": "Closed", "loss.1.incurred": "40000", "loss.1.status": "Open" }).changes, []);
+
+  const out = lossesFromForm(rows, {
+    "loss.0.incurred": "8200", "loss.0.status": "Closed", "loss.0.remove": "on",
+    "loss.1.incurred": "$52,500", "loss.1.status": "Closed",
+    "loss.new.date": "2025-06-01", "loss.new.description": "Ladder fall", "loss.new.incurred": "12000", "loss.new.status": "Open",
+  });
+  assert.deepEqual(out.rows, [
+    { date: "2025-01-09", description: "Water damage", incurred: 52_500, status: "Closed" },
+    { date: "2025-06-01", description: "Ladder fall", incurred: 12_000, status: "Open" },
+  ]);
+  assert.equal(out.changes.length, 3);
+  assert.match(out.changes[0], /Trip and fall removed/);
+  assert.match(out.changes[1], /Water damage: \$40,000 → \$52,500, Open → Closed/);
+  assert.match(out.changes[2], /Ladder fall added \(\$12,000, Open\)/);
+
+  assert.throws(() => lossesFromForm(rows, { "loss.1.incurred": "lots" }), (e: unknown) => e instanceof LossInputError && e.field === "loss.1.incurred");
+  assert.throws(() => lossesFromForm(rows, { "loss.new.description": "Fall", "loss.new.incurred": "100" }), /YYYY-MM-DD/);
+  assert.throws(() => lossesFromForm(rows, { "loss.new.date": "2025-06-01", "loss.new.incurred": "100" }), /say what happened/);
+  assert.deepEqual(lossesFromForm(rows, { "loss.new.date": "", "loss.new.description": "", "loss.new.incurred": "", "loss.new.status": "Open" }).changes, [], "a blank new row adds nothing");
+});

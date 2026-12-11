@@ -79,7 +79,7 @@ export async function openWorksheet(sub: SubmissionRow, actor: string, at: Date 
 
 export function flagsFor(sub: SubmissionRow, ws: WorksheetRow): Flag[] {
   return referralFlags({
-    data: sub.data, extraction: sub.extraction, correctedFields: sub.corrected_fields,
+    data: sub.data, extraction: sub.extraction, correctedFields: sub.corrected_fields, confirmedFields: Object.keys(sub.confirmed_fields ?? {}),
     inputs: ws.rating_inputs, schedule: ws.schedule, expiringLosses: sub.renewal_of?.losses,
   });
 }

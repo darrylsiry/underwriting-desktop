@@ -5,7 +5,8 @@ import { SubmitButton } from "@/components/submit-button";
 import { Pill, when, whenDate } from "@/components/ui";
 import { auditTrail } from "@/lib/audit";
 import { recordedApart } from "@/lib/timeline-merge";
-import { quoteFormEffective, suggestedSubjectivities } from "@/lib/quote-terms";
+import { quoteFormEffective } from "@/lib/quote-terms";
+import { quoteFormSubjectivities } from "@/lib/quote-drift";
 import { bindBlockers, quoteState } from "@/lib/bind-rules";
 import { assumedInputs, clearanceStatus } from "@/lib/referrals";
 import { policiesForSubmission } from "@/lib/policies";
@@ -20,16 +21,17 @@ import {
 import { factorText } from "@/lib/format";
 import { Flash } from "@/components/flash";
 import { ReasonForm } from "@/components/reason-form";
-import { DECLINE_REASONS, NOT_TAKEN_REASONS, closureText } from "@/lib/file-closure";
+import { DECLINE_REASONS, NOT_TAKEN_REASONS, closureText, declineConfirmText } from "@/lib/file-closure";
 import { closeQuoteAction } from "@/app/quotes/[id]/actions";
 import { declineAction } from "../../actions";
 import { ClearReferralForm } from "./clear-referral-form";
 import { activeRateVersion, boundFlags, money, openWorksheet, rateableClasses, readiness } from "@/lib/worksheets";
 import { inputText, quoteDrift } from "@/lib/renewal-compare";
 import { expiringOf } from "@/lib/renewals";
-import { ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, FieldMessage, WaitForSave, RatingFreshness } from "../action-form";
+import { ActionCheckbox, ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, FieldMessage, WaitForSave, RatingFreshness } from "../action-form";
 import { IssueQuoteForm } from "../issue-quote-form";
-import { QuoteDriftNotice, StatusChips } from "../status-chips";
+import { QuoteDriftNotice, StatusChips, unbindableReason } from "../status-chips";
+import { ClassNameHint } from "./class-name-hint";
 import { bindAction, clearReferralAction, issueQuoteAction, saveAndRateAction } from "./actions";
 import { BindForm } from "./bind-form";
 import { WorksheetInput } from "./worksheet-input";
@@ -52,9 +54,12 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
   const { msg, error } = await searchParams;
   const sub = await getSubmission(id);
   if (!sub) notFound();
+  // UX-098: the notices name the file, as the renewal page's do.
+  const title = <h1 className="mb-4 text-2xl font-semibold">{sub.applicant_name || sub.reference} · Workbench</h1>;
   if (sub.status === "declined") {
     return (
       <main className="mx-auto max-w-3xl p-8">
+        {title}
         <p className="rounded bg-slate-100 px-4 py-3 text-slate-800">
           {sub.reference}: {sub.decline ? closureText("Declined", sub.decline) : "declined"}. <Link href={`/submissions/${id}`} className="underline">Open its intake page</Link> to reopen it.
         </p>
@@ -62,10 +67,15 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
     );
   }
   if (sub.status !== "accepted") {
+    // A file accepted before and reopened isn't "still" in review: say what it is (UX-098).
+    const reopened = (await auditTrail("submission", id)).some((e) => e.action === "submission.intake_reopened");
     return (
       <main className="mx-auto max-w-3xl p-8">
+        {title}
         <p className="rounded bg-amber-50 px-4 py-3 text-amber-800">
-          {sub.reference} is still in intake review. <Link href={`/submissions/${id}`} className="underline">Review and accept it</Link> first.
+          {reopened
+            ? <>{sub.reference} is reopened for corrections. <Link href={`/submissions/${id}`} className="underline">Finish the review and accept it again</Link> to work on it.</>
+            : <>{sub.reference} is still in intake review. <Link href={`/submissions/${id}`} className="underline">Review and accept it</Link> first.</>}
         </p>
       </main>
     );
@@ -79,13 +89,14 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
   const quotes = await quotesForSubmission(id);
   const latest = quotes[0];
   const effective = quoteFormEffective(latest, String(sub.data.policy?.effective_date ?? ""), trail);   // CR-181
-  const subjectivities = latest?.subjectivities ?? (sub.kind === "renewal"
-    ? ["Signed renewal application or no-change confirmation", ...suggestedSubjectivities(flags, sub.data).slice(1)]
-    : suggestedSubjectivities(flags, sub.data));
   const [policy] = await policiesForSubmission(id);
+  const latestFull = latest && !policy ? await getQuote(latest.id) : null;
+  const subjectivities = quoteFormSubjectivities(sub, ws, flags, latestFull, trail);   // UX-094
   const today = todayIso();
   const bindIssues = latest ? bindBlockers(latest, today) : [];
-  const assumed = new Set(assumedInputs(sub.data, ws.rating_inputs).map((a) => a.key as string));   // UX-077
+  const blocked = unbindableReason(latest, latest ? quoteState(latest, today) : null);
+  const confirmations = sub.confirmed_fields ?? {};
+  const assumed = new Set(assumedInputs(sub.data, ws.rating_inputs, Object.keys(confirmations)).map((a) => a.key as string));   // UX-077, UX-088
   // CR-100: a bound file shows what was bound, frozen on its quote; the worksheet may have moved on after that quote was issued.
   const boundQuote = policy ? await getQuote(policy.quote_id) : null;
   const rating = boundQuote?.rating ?? ws.last_rating;
@@ -95,8 +106,9 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
   const total = scheduleTotal(shownSchedule);
 
   // UX-003: does the worksheet still say what the latest issued quote says? The quote froze its inputs and schedule.
-  const { quoteCurrent, drift } = quoteDrift(latest && !policy ? await getQuote(latest.id) : null, ws, sub);
+  const { quoteCurrent, drift } = quoteDrift(latestFull, ws, sub);
   const differs = drift.length > 0;
+  const shownIssues = differs && blocked ? bindIssues.filter((b) => !b.startsWith("The quote expired")) : bindIssues;
   const chips = worksheetChips({
     policyNumber: policy?.policy_number, quote: latest ? { number: latest.quote_number, version: latest.version, state: quoteState(latest, todayIso()) } : null, quoteCurrent,
     hasRating: !!rating, rated, ready, openReferrals: openReferrals.length,
@@ -104,7 +116,7 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
 
   const exp = expiringOf(sub);
   const issueForm = (
-    <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={today} subjectivities={subjectivities} ratingId={ws.last_rating?.rating_id}
+    <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={today} subjectivities={subjectivities.lines} added={latest ? subjectivities.added : []} version={latest ? latest.version + 1 : 1} ratingId={ws.last_rating?.rating_id}
       label={latest ? `Issue revised ${exp ? "renewal " : ""}quote (v${latest.version + 1})` : `Issue ${exp ? "renewal " : ""}quote · ${rating ? money(rating.total) : ""}`} />
   );
 
@@ -164,8 +176,8 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
               </ul>
               {!policy && (
                 <div className="border-t border-slate-100 p-4">
-                  <ReasonForm id="decline" action={declineAction.bind(null, id)} summary="Decline this file…" reasons={DECLINE_REASONS} submitLabel="Decline file" pending="Declining…"
-                    confirmText={`Decline ${sub.reference}? It leaves your desk and stays searchable with its history.${latest?.status === "issued" ? ` ${latest.quote_number} v${latest.version} closes with it.` : ""}`} />
+                  <ReasonForm id="decline" action={declineAction.bind(null, id, "workbench")} summary="Decline this file…" reasons={DECLINE_REASONS} submitLabel="Decline file" pending="Declining…"
+                    confirmText={declineConfirmText(sub, latest)} />
                 </div>
               )}
             </Card>
@@ -238,11 +250,21 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                       <WorksheetInput def={d} saved={editValue(d, shownInputs)} unit={inputUnit(d)} list={d.key === "class_code" ? "rateable-classes" : undefined} />
                     )}
                     <FieldMessage name={d.key} />
-                    {!policy && assumed.has(d.key) && <span className="text-[11px] font-medium text-amber-700">assumed, not stated</span>}
+                    {!policy && assumed.has(d.key) && <>
+                      <span className="text-[11px] font-medium text-amber-700">assumed, not stated</span>
+                      <Confirm path={`operations.${d.key}`} label={d.label} />
+                    </>}
+                    {confirmations[`operations.${d.key}`] && sub.data.operations?.[d.key] == null && (
+                      <span className="text-[11px] text-emerald-700">confirmed with broker by {confirmations[`operations.${d.key}`].by}</span>
+                    )}
                     {d.key === "class_code" && <>
                       <datalist id="rateable-classes">{[...classes].map(([code, name]) => <option key={code} value={code}>{name}</option>)}</datalist>
-                      <span className="text-[11px] text-slate-600">{classes.size ? classes.get(shownInputs.class_code) ?? "Not a rated class" : ""}</span>
-                      {flags.some((f) => f.code === "CLASS_INFERRED") && !policy && <span className="text-[11px] font-medium text-amber-700">inferred, confirm with broker</span>}
+                      <ClassNameHint classes={[...classes]} saved={shownInputs.class_code} />{/* UX-091: follows the typed code */}
+                      {flags.some((f) => f.code === "CLASS_INFERRED") && !policy && <>
+                        <span className="text-[11px] font-medium text-amber-700">inferred, confirm with broker</span>
+                        <Confirm path="operations.class_code" label="Class code" />
+                      </>}
+                      {confirmations["operations.class_code"] && <span className="text-[11px] text-emerald-700">confirmed by {confirmations["operations.class_code"].by}</span>}
                     </>}
                     {exp && (() => {
                       const was = inputText(d.key, exp.rating_inputs[d.key]);
@@ -315,7 +337,7 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                       // UX-013: quote numbers look like the links they are; superseded rows are quiet, not faint.
                       <li key={q.id} className={`flex items-center gap-2 ${q.status === "superseded" ? "text-slate-500" : ""}`}>
                         <Link href={`/quotes/${q.id}`} className="font-mono text-xs text-indigo-600 hover:underline">{q.quote_number} v{q.version}</Link>
-                        <Pill status={q.status} />
+                        <Pill status={quoteState(q, today)} />{/* UX-054 */}
                         <span className="ml-auto tabular-nums">{money(q.total)}</span>
                         <a href={`/quotes/${q.id}/pdf`} target="_blank" className="text-xs text-indigo-600 hover:underline">PDF</a>
                       </li>
@@ -323,7 +345,7 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                   </ul>
                 )}
                 {/* UX-003: the worksheet has moved on from the issued quote; say so, and lead with the revised quote. */}
-                {differs && latest && <QuoteDriftNotice quote={latest} changes={drift} newTotal={rated && rating ? rating.total : null} />}
+                {differs && latest && <QuoteDriftNotice quote={latest} changes={drift} newTotal={rated && rating ? rating.total : null} blocked={blocked} />}
                 {differs && !policy && (ready ? (
                   <WaitForSave hint={WAIT}>{issueForm}</WaitForSave>
                 ) : (
@@ -333,7 +355,8 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                 ))}
                 {!policy && latest?.status === "issued" && (
                   bindIssues.length ? (
-                    <p className="rounded bg-amber-50 px-2 py-1 text-xs text-amber-800">{bindIssues.join("; ")}</p>
+                    // UX-093: the drift notice already says the quote expired; the rest still shows here.
+                    shownIssues.length > 0 && <p className="rounded bg-amber-50 px-2 py-1 text-xs text-amber-800">{shownIssues.join("; ")}</p>
                   ) : (
                     // UX-002: Bind waits for unsaved rating edits to be saved & rated (or reverted).
                     <WaitForSave hint={WAIT}>
@@ -449,6 +472,15 @@ function Card({ title, id, children }: { title: string; id?: string; children: R
       <h2 className="border-b border-slate-100 px-4 py-2 text-xs font-medium uppercase tracking-wide text-slate-500">{title}</h2>
       {children}
     </section>
+  );
+}
+
+/** UX-088: the underwriter checked an assumed or inferred value with the broker and it stands. Saved with Save & rate. */
+function Confirm({ path, label }: { path: string; label: string }) {
+  return (
+    <span className="flex items-center gap-1 text-[11px] text-slate-600">
+      <ActionCheckbox name={`confirm.${path}`} aria-label={`${label}: confirmed with the broker`} /> Confirmed with broker
+    </span>
   );
 }
 

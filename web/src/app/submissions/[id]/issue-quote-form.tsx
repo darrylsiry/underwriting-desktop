@@ -19,8 +19,9 @@ const border = (bad: boolean) => (bad ? "border-rose-400 bg-rose-50" : "border-s
  * without blocking, since it can be a deliberate backdate. CR-148: `ratingId` is the rating
  * the button's price came from, so a re-rate in another tab can't issue at a price nobody saw.
  */
-export function IssueQuoteForm({ action, effective, today, subjectivities, label, ratingId, primary = true }: {
+export function IssueQuoteForm({ action, effective, today, subjectivities, label, ratingId, primary = true, added = [], version }: {
   action: FormAction; effective: string; today: string; subjectivities: string[]; label: string; ratingId?: string; primary?: boolean;
+  added?: string[]; version?: number;   // UX-094: lines a revision adds because the file changed since the last version
 }) {
   const [raw, dispatch] = useActionState<FormState, FormData>(action, {});
   const state = raw ?? {};   // undefined after a successful redirect
@@ -46,7 +47,8 @@ export function IssueQuoteForm({ action, effective, today, subjectivities, label
         </div>
       </div>
       <label className="flex flex-col gap-1 text-xs text-slate-500">Subjectivities (one per line)
-        <textarea name="subjectivities" rows={4} defaultValue={v("subjectivities", subjectivities.join("\n"))} className={`${input} ${border(false)} text-xs`} />
+        <textarea name="subjectivities" rows={Math.max(4, subjectivities.length)} defaultValue={v("subjectivities", subjectivities.join("\n"))} className={`${input} ${border(false)} text-xs`} />
+        {added.length > 0 && <span className="text-amber-800" role="status">Added for v{version} because the file changed since v{(version ?? 2) - 1}: {added.join("; ")}</span>}
       </label>
       {state.error && !state.field && <p className="rounded bg-rose-50 px-2 py-1 text-xs text-rose-700" role="alert">{state.error}</p>}
       <SubmitButton pending="Issuing quote and building PDF…"

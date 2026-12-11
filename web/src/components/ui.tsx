@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { statusText } from "@/lib/text";
 
 export function Section({ title, children, action }: { title: string; children: React.ReactNode; action?: React.ReactNode }) {
   return (
@@ -22,8 +23,9 @@ const PILL: Record<string, string> = {
   non_renewed: "bg-rose-50 text-rose-700", renewal: "bg-indigo-50 text-indigo-700", "prior system": "bg-slate-100 text-slate-500",
 };
 
-export function Pill({ status }: { status: string }) {
-  return <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${PILL[status] ?? "bg-slate-100 text-slate-600"}`}>{status.replace("_", " ")}</span>;
+/** A status chip. `label` says it where the status alone is ambiguous ("renewal not started", UX-096). */
+export function Pill({ status, label }: { status: string; label?: string }) {
+  return <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-xs font-medium ${PILL[status] ?? "bg-slate-100 text-slate-600"}`}>{label ?? statusText(status)}</span>;
 }
 
 export function Empty({ children }: { children: React.ReactNode }) {

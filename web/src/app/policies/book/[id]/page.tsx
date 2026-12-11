@@ -9,6 +9,8 @@ import { RENEWAL_WINDOW_DAYS, daysUntil } from "@/lib/dashboard";
 import { inputText } from "@/lib/renewal-compare";
 import { getBookPolicy, renewalOfPolicy } from "@/lib/renewals";
 import { todayIso } from "@/lib/time";
+import { quoteState } from "@/lib/bind-rules";
+import { statusText } from "@/lib/text";
 import { INPUT_DEFS, SCHEDULE_CATEGORIES } from "@/lib/worksheet";
 import { nonRenewAction, reverseNonRenewalAction, startRenewalAction } from "../../actions";
 import { StartRenewalForm } from "../../start-renewal-form";
@@ -46,7 +48,7 @@ export default async function BookPolicyPage({ params, searchParams }: Props) {
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <h1 className="text-2xl font-semibold">{p.policy_number}</h1>
         <Pill status="prior system" />
-        <Pill status={p.renewal_status} />
+        <Pill status={p.renewal_status} label={`renewal ${statusText(p.renewal_status)}`} />{/* UX-096 */}
       </div>
       <p className="mt-1 text-sm text-slate-500">
         {p.insured_name} · {p.class_code} {p.class_description} · {p.producer} · underwriter {p.underwriter}
@@ -87,7 +89,7 @@ export default async function BookPolicyPage({ params, searchParams }: Props) {
           ) : <Empty>No rating inputs on file for this policy.</Empty>}
         </Section>
         {/* UX-023: when it expires, whether a renewal is due yet, and a confirm before one is created. */}
-        <Section title={`Renewal · ${p.renewal_status.replace("_", " ")}`}>
+        <Section title={`Renewal · ${statusText(p.renewal_status)}`}>
           <div className="p-4 text-sm">
             {p.renewal_status === "non_renewed" && p.non_renewal ? (
               <>
@@ -123,7 +125,7 @@ export default async function BookPolicyPage({ params, searchParams }: Props) {
                     {renewal.quotes.map((q) => (
                       <li key={q.id} className={`flex items-center gap-2 ${q.status === "superseded" ? "text-slate-500" : ""}`}>
                         <Link href={`/quotes/${q.id}`} className="font-mono text-xs text-indigo-600 hover:underline">{q.quote_number} v{q.version}</Link>{/* UX-013 */}
-                        <Pill status={q.status} />
+                        <Pill status={quoteState(q, todayIso())} />{/* UX-054 */}
                         <span className="ml-auto tabular-nums">{money(q.total)}</span>
                         <a href={`/quotes/${q.id}/pdf`} target="_blank" className="text-xs text-indigo-600 hover:underline">Quote PDF</a>
                         {q.has_memo && <a href={`/quotes/${q.id}/memo`} target="_blank" className="text-xs text-indigo-600 hover:underline">Memo</a>}

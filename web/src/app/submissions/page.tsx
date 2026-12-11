@@ -72,7 +72,7 @@ export default async function SubmissionsPage({ searchParams }: { searchParams: 
             const st = stages.get(s.id)!;
             const conflicted = new Set(s.extraction.conflicts.map((c) => c.path));
             const flags = FIELD_DEFS.filter((d) =>
-              openAttention(d.path, getPath(s.data, d.path), s.extraction.fields[d.path], conflicted.has(d.path), s.corrected_fields.includes(d.path))).length;
+              openAttention(d.path, getPath(s.data, d.path), s.extraction.fields[d.path], conflicted.has(d.path), s.corrected_fields.includes(d.path) || d.path in (s.confirmed_fields ?? {}))).length;   // UX-088
             const missing = missingForRating(s.data).length;
             const receipts = getPath(s.data, "operations.gross_receipts");
             return (
@@ -96,7 +96,7 @@ export default async function SubmissionsPage({ searchParams }: { searchParams: 
                     </span>
                   )}
                 </td>
-                <td className="px-4 py-2"><StageChip stage={st} /></td>
+                <td className="px-4 py-2"><StageChip stage={st} />{s.decline && <span className="mt-0.5 block text-xs text-slate-500">{s.decline.reason}</span>/* UX-089 */}</td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs text-slate-500"><time dateTime={iso(s.received_at)}>{when(s.received_at)}</time></td>
               </tr>
             );

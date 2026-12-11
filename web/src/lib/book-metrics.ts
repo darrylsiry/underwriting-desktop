@@ -49,6 +49,9 @@ export function claimsOnFile(sub: {
 /** The years of losses the book's `incurred` covers. */
 export const LOSS_HISTORY_YEARS = 5;
 export const LOSS_RATIO_BASIS = "five-year losses on current premium";
+/** Beside a table whose rows show a ratio, so a row's figure can be checked against its own premium (UX-087). */
+export const LR_NOTE = `LR: loss ratio, ${LOSS_RATIO_BASIS} (premium × ${LOSS_HISTORY_YEARS}).`;
+export const LOSSES_HEADING = "Losses (5 yr, ratio on 5 yrs' premium)";
 
 /**
  * Five years of incurred over five years of premium, approximated from one term's premium (CR-124).

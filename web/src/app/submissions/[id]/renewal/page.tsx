@@ -11,7 +11,8 @@ import { Fragment } from "react";
 import { SubmitButton } from "@/components/submit-button";
 import { Pill, RowLink, Section, money, when, whenDate } from "@/components/ui";
 import { policiesForSubmission } from "@/lib/policies";
-import { addYears, producerOf, suggestedSubjectivities } from "@/lib/quote-terms";
+import { addYears, producerOf } from "@/lib/quote-terms";
+import { quoteFormSubjectivities } from "@/lib/quote-drift";
 import { getQuote, quotesForSubmission } from "@/lib/quotes";
 import { changeSummary, compareRenewal, coverageGapNote, quoteDrift, pctText, signed, type Comparison, type Side } from "@/lib/renewal-compare";
 import { factorText } from "@/lib/format";
@@ -21,7 +22,7 @@ import { currentUser } from "@/lib/user";
 import { worksheetChips } from "@/lib/worksheet";
 import { activeRateVersion, openWorksheet, readiness } from "@/lib/worksheets";
 import { IssueQuoteForm } from "../issue-quote-form";
-import { QuoteDriftNotice, StatusChips } from "../status-chips";
+import { QuoteDriftNotice, StatusChips, unbindableReason } from "../status-chips";
 import { issueQuoteAction } from "../workbench/actions";
 import { reRateAction } from "./actions";
 
@@ -75,10 +76,10 @@ export default async function RenewalPage({ params, searchParams }: Props) {
   const [quotes, policies] = await Promise.all([quotesForSubmission(id), policiesForSubmission(id)]);
   const latest = quotes[0];
   const policy = policies[0];
-  const effective = quoteFormEffective(latest, String(sub.data.policy?.effective_date ?? exp.expiration_date), await auditTrail("submission", id));   // CR-181
+  const trail = await auditTrail("submission", id);
+  const effective = quoteFormEffective(latest, String(sub.data.policy?.effective_date ?? exp.expiration_date), trail);   // CR-181
   const expiration = latest?.expiration_date ?? addYears(effective, 1);
   const gap = coverageGapNote(exp.expiration_date, effective);
-  const subjectivities = latest?.subjectivities ?? ["Signed renewal application or no-change confirmation", ...suggestedSubjectivities(flags, sub.data).slice(1)];
   const expiringHref = exp.source === "book" ? `/policies/book/${exp.policy_id}` : `/policies/${exp.policy_id}`;
 
   const expiringSide: Side = { inputs: exp.rating_inputs, schedule: exp.schedule, rating: exp.rating, effective_date: exp.effective_date, expiration_date: exp.expiration_date };
@@ -91,7 +92,10 @@ export default async function RenewalPage({ params, searchParams }: Props) {
   const b = comparison?.bridge;
 
   // UX-003: the same chip pair and drift notice as the workbench, so the two pages agree about one file.
-  const { quoteCurrent, drift } = quoteDrift(latest && !policy ? await getQuote(latest.id) : null, ws, sub);
+  const latestFull = latest && !policy ? await getQuote(latest.id) : null;
+  const { quoteCurrent, drift } = quoteDrift(latestFull, ws, sub);
+  const subjectivities = quoteFormSubjectivities(sub, ws, flags, latestFull, trail);   // UX-094
+  const blocked = unbindableReason(latest, latest ? quoteState(latest, todayIso()) : null);   // UX-093
   const chips = worksheetChips({
     policyNumber: policy?.policy_number, quote: latest ? { number: latest.quote_number, version: latest.version, state: quoteState(latest, todayIso()) } : null, quoteCurrent,
     hasRating: !!ws.last_rating, rated, ready, openReferrals: openReferrals.length,
@@ -231,7 +235,7 @@ export default async function RenewalPage({ params, searchParams }: Props) {
                       {/* UX-013: quote numbers look like the links they are; superseded rows are quiet, not faint. */}
                       <li className={`flex items-center gap-2 ${q.status === "superseded" ? "text-slate-500" : ""}`}>
                         <Link href={`/quotes/${q.id}`} className="font-mono text-xs text-indigo-600 hover:underline">{q.quote_number} v{q.version}</Link>
-                        <Pill status={q.status} />
+                        <Pill status={quoteState(q, todayIso())} />{/* UX-054 */}
                         <span className="ml-auto tabular-nums">{money(q.total)}</span>
                       </li>
                       <li className="flex gap-3 pl-1 text-xs">
@@ -243,7 +247,7 @@ export default async function RenewalPage({ params, searchParams }: Props) {
                   ))}
                 </ul>
               )}
-              {drift.length > 0 && latest && <QuoteDriftNotice quote={latest} changes={drift} newTotal={rated && ws.last_rating ? ws.last_rating.total : null} />}
+              {drift.length > 0 && latest && <QuoteDriftNotice quote={latest} changes={drift} newTotal={rated && ws.last_rating ? ws.last_rating.total : null} blocked={blocked} />}
               {/* UX-042: with a current quote out, the likely next step is to bind; revising stays one click away (the workbench's pattern). */}
               {!policy && ready && latest && quoteCurrent ? (
                 <>
@@ -253,17 +257,18 @@ export default async function RenewalPage({ params, searchParams }: Props) {
                   <details>
                     <summary className="cursor-pointer text-xs text-indigo-600">Revise renewal quote (v{latest.version + 1})</summary>
                     <div className="mt-3">
-                      <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={todayIso()} subjectivities={subjectivities} ratingId={ws.last_rating?.rating_id}
+                      <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={todayIso()} subjectivities={subjectivities.lines} added={subjectivities.added} version={latest.version + 1} ratingId={ws.last_rating?.rating_id}
                         label={`Issue revised renewal quote (v${latest.version + 1})`} primary={false} />
                     </div>
                   </details>
                 </>
               ) : !policy && (ready ? (
-                <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={todayIso()} subjectivities={subjectivities} ratingId={ws.last_rating?.rating_id}
+                <IssueQuoteForm action={issueQuoteAction.bind(null, id)} effective={effective} today={todayIso()} subjectivities={subjectivities.lines} added={latest ? subjectivities.added : []} version={latest ? latest.version + 1 : 1} ratingId={ws.last_rating?.rating_id}
                   label={latest ? `Issue revised renewal quote (v${latest.version + 1})` : `Issue renewal quote · ${money(ws.last_rating!.total)}`} />
               ) : (
                 <p className="text-slate-500">
-                  {!rated ? "Rate the renewing terms to quote." : `Clear ${openReferrals.length} open referral${openReferrals.length === 1 ? "" : "s"} on the workbench to quote.`}
+                  {/* UX-091: the referrals are a click away. */}
+                  {!rated ? "Rate the renewing terms to quote." : <><RowLink href={`/submissions/${id}/workbench#referrals`}>Clear {openReferrals.length} open referral{openReferrals.length === 1 ? "" : "s"} on the workbench</RowLink> to quote.</>}
                 </p>
               ))}
               {latest && !policy && !(ready && quoteCurrent) && <p className="text-xs text-slate-500">Bind from the <RowLink href={`/submissions/${id}/workbench`}>workbench</RowLink> once the broker confirms.</p>}

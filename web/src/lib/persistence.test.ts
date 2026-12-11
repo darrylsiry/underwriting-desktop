@@ -39,7 +39,7 @@ const { customerDb, policyDb, pools } = await import("./db.ts");
 const { auditTrail } = await import("./audit.ts");
 const { LOSS_RATIO_BASIS, lossRatio } = await import("./book-metrics.ts");
 const { loadAgentActivity, mockupIds, readMockup, readReport } = await import("./agent-activity.ts");
-const { closeQuote, declineSubmission, markSubjectivityReceived, nonRenewPolicy, reopenDeclined, reopenIntake, reverseNonRenewal } = await import("./file-closure.ts");
+const { closeQuote, declineConfirmText, declineSubmission, markSubjectivityReceived, nonRenewPolicy, reopenDeclined, reopenIntake, reopenSubjectivity, reverseNonRenewal } = await import("./file-closure.ts");
 const { addDays } = await import("./quote-terms.ts");
 const { loadDashboard, submissionStagesById } = await import("./dashboard.ts");
 const { quoteDrift } = await import("./renewal-compare.ts");
@@ -49,7 +49,8 @@ const { bindQuote } = await import("./policies.ts");
 const { storePublished } = await import("./published-reports.ts");
 const { getQuote, issueQuote } = await import("./quotes.ts");
 const { startRenewal } = await import("./renewals.ts");
-const { acceptSubmission, dataFingerprint, getSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
+const { acceptSubmission, confirmFields, dataFingerprint, getSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
+const { driftText, liveQuoteDrift, quoteFormSubjectivities } = await import("./quote-drift.ts");
 const { todayIso } = await import("./time.ts");
 const { StaleWorksheetError, worksheetFingerprint } = await import("./worksheet.ts");
 const { activeRateVersion, clearReferral, flagsFor, getWorksheet, openWorksheet, readiness, saveAndRate } = await import("./worksheets.ts");
@@ -866,4 +867,90 @@ test("a FEIN corrected on a reopened intake keeps or moves the insured, quotes f
   assert.equal((await getQuote(movedQuote.id))!.insured_id, now, "its quote moved with it");
   assert.ok((await actions("quote", movedQuote.id)).includes("quote.insured_changed"));
   assert.equal((await bindQuote(movedQuote.id, new Set(), ACTOR)).insured_id, now);
+});
+
+// --- step 35: the rest of the UX backlog (UX-058, UX-084, UX-088, UX-094, UX-095, UX-097) ---
+
+test("a reopened intake's loss rows can be corrected, and the history keeps both versions (UX-058)", options, async () => {
+  const { sub } = await reopenedQuoted();
+  const changed = await saveReview(sub.id, {
+    "loss.new.date": "2025-06-01", "loss.new.description": "Fall from roof edge", "loss.new.incurred": "250000", "loss.new.status": "Open",
+  }, ACTOR);
+  assert.equal(changed, 1);
+  const after = await fresh(sub.id);
+  assert.deepEqual(after.data.loss_history, [{ date: "2025-06-01", description: "Fall from roof edge", incurred: 250_000, status: "Open" }]);
+  assert.ok(after.corrected_fields.includes("loss_history"));
+  const row = (await auditTrail("submission", sub.id)).find((e) => e.action === "submission.losses_corrected")!;
+  assert.deepEqual(row.before, { loss_history: [] });
+  assert.deepEqual((row.after as { loss_history: unknown[] }).loss_history.length, 1);
+  assert.match(row.summary, /Fall from roof edge added \(\$250,000, Open\)/);
+  assert.equal(await saveReview(sub.id, { "loss.0.incurred": "250000", "loss.0.status": "Open" }, ACTOR), 0, "the same values again change nothing");
+});
+
+test("a revision suggests what the corrected file now needs, and keeps the last version's lines (UX-094)", options, async () => {
+  const { sub, quote } = await reopenedQuoted();
+  await saveReview(sub.id, { "loss.new.date": "2025-06-01", "loss.new.description": "Fall", "loss.new.incurred": "250000", "loss.new.status": "Open" }, ACTOR);
+  await acceptSubmission(sub.id, ACTOR);
+  const accepted = await fresh(sub.id);
+  const ws = (await getWorksheet(sub.id))!;
+  const full = (await getQuote(quote.id))!;
+  const { lines, added } = quoteFormSubjectivities(accepted, ws, flagsFor(accepted, ws), full, await auditTrail("submission", sub.id));
+  assert.deepEqual(added, ["Current adjuster's status report on open claims"]);
+  assert.deepEqual(lines, [...full.subjectivities, ...added]);
+});
+
+test("a confirmed value settles its doubt with who and when, once (UX-088)", options, async () => {
+  const sub = await newSubmission({ accept: false });
+  assert.equal(await confirmFields(sub.id, ["operations.class_code", "not.a.field", "operations.class_code"], ACTOR), 1);
+  const confirmed = (await fresh(sub.id)).confirmed_fields;
+  assert.deepEqual(Object.keys(confirmed), ["operations.class_code"]);
+  assert.equal(confirmed["operations.class_code"].by, ACTOR);
+  assert.equal(await confirmFields(sub.id, ["operations.class_code"], ACTOR), 0, "confirmed already");
+  const row = (await auditTrail("submission", sub.id)).find((e) => e.action === "submission.field_confirmed")!;
+  assert.match(row.summary, /Class code confirmed as 91580/);
+  await declineSubmission(await fresh(sub.id), { reason: "Price" }, ACTOR);
+  await assert.rejects(confirmFields(sub.id, ["operations.gross_receipts"], ACTOR), /declined/);
+});
+
+test("a subjectivity marked received by mistake goes back to open with its due date, and its chase returns (UX-084)", options, async () => {
+  const quote = await issueQuote(await ratedSubmission(), { ...period(), subjectivities: "Signed application\nLoss runs" }, ACTOR);
+  const policy = await bindQuote(quote.id, new Set(), ACTOR);
+  const read = async () => (await policyDb.query<{ subjectivities: { status: string; due_date: string | null; received_by?: string }[] }>("SELECT subjectivities FROM policies WHERE id = $1", [policy.id])).rows[0].subjectivities;
+  const due = (await read())[0].due_date;
+  await markSubjectivityReceived(policy.id, 0, ACTOR);
+  await markSubjectivityReceived(policy.id, 1, ACTOR);
+  assert.equal(await taskFor(policy.id), undefined);
+
+  await reopenSubjectivity(policy.id, 1, ACTOR);
+  const [first, second] = await read();
+  assert.equal(first.status, "received");
+  assert.deepEqual(second, { text: "Loss runs", status: "open", due_date: due });
+  assert.ok(await taskFor(policy.id), "the chase task is back");
+  await assert.rejects(reopenSubjectivity(policy.id, 1, ACTOR), /already open/);
+  assert.ok((await actions("policy", policy.id)).includes("policy.subjectivity_reopened"));
+});
+
+test("a decline names what else it ends, before and after (UX-095)", options, async () => {
+  const sub = await ratedSubmission();
+  const quote = await issueQuote(sub, period(), ACTOR);
+  assert.match(declineConfirmText(sub, quote), new RegExp(`Also: ${quote.quote_number} v1 closes as not taken\\.$`));
+  assert.doesNotMatch(declineConfirmText(sub, undefined), /Also/);
+  assert.deepEqual(await declineSubmission(await fresh(sub.id), { reason: "Price" }, ACTOR), [`${quote.quote_number} v1 closed as not taken`]);
+});
+
+test("a live quote the corrected file no longer matches becomes a task to issue v2, not to chase v1 (UX-097)", options, async () => {
+  const { sub, quote } = await reopenedQuoted();
+  await saveReview(sub.id, { "applicant.name": "Corrected Roofing Co" }, ACTOR);
+  await acceptSubmission(sub.id, ACTOR);
+  const drift = await liveQuoteDrift(await fresh(sub.id));
+  assert.ok(drift);
+  assert.equal(driftText(drift), `${quote.quote_number} v1 no longer matches the file: Named insured.`);
+  const task = await taskFor(sub.id);
+  assert.equal(task?.title, "Issue revised quote: Corrected Roofing Co");
+  assert.equal(await taskFor(quote.id), undefined, "no task to chase the quote that no longer matches");
+
+  const clean = await reopenedQuoted();
+  await acceptSubmission(clean.sub.id, ACTOR);
+  assert.equal(await liveQuoteDrift(await fresh(clean.sub.id)), null);
+  assert.match((await taskFor(clean.quote.id))?.title ?? "", /^Chase bind order/);
 });

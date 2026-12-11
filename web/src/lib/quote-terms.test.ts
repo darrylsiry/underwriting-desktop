@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { addDays, addYears, formsFor, parseSubjectivities, producerFields, producerLines, producerOf, quoteLimits, quotePeriod, suggestedSubjectivities, quoteFormEffective, quotedFactChanges } from "./quote-terms.ts";
+import { addDays, addYears, dataAtIssue, revisedSubjectivities, suggestedFor, formsFor, parseSubjectivities, producerFields, producerLines, producerOf, quoteLimits, quotePeriod, suggestedSubjectivities, quoteFormEffective, quotedFactChanges } from "./quote-terms.ts";
 import { buildSyntheticCase, rng } from "./synthetic-risk.ts";
 import type { Flag } from "./referrals.ts";
 import type { SubmissionData } from "./submission.ts";
@@ -107,4 +107,31 @@ test("what a quote froze about the insured and producer, against the file now (U
   const quoted = { insured_name: "Desert Bloom LC", terms: { insured_address: ["1 Main St", "Austin, TX 78701"], producer: ["Copper State", "Lena Ruiz"] } };
   assert.deepEqual(quotedFactChanges(quoted, { applicant_name: "Desert Bloom LC", data }), []);
   assert.deepEqual(quotedFactChanges(quoted, { applicant_name: "Desert Bloom LLC", data }), [{ label: "Named insured", from: "Desert Bloom LC", to: "Desert Bloom LLC" }]);
+});
+
+test("a revised quote keeps the last version's lines and adds only what the file's change suggests (UX-094)", () => {
+  const last = ["Signed and dated application", "Loss runs for 3 years"];
+  const then = ["Signed and dated application", "Five years of loss runs", "Confirmation of operations and class code"];
+  const now = ["Signed and dated application", "Five years of loss runs", "Current adjuster's status report on open claims"];
+  // The loss-runs line was rewritten and the class line removed on purpose: neither comes back; the new claim line is added.
+  assert.deepEqual(revisedSubjectivities(last, now, then), { lines: [...last, "Current adjuster's status report on open claims"], added: ["Current adjuster's status report on open claims"] });
+  assert.deepEqual(revisedSubjectivities(last, then, then).added, []);
+  assert.equal(suggestedFor("renewal", [], data({ street: "1 Main", zip: "75001", fein: "12-3456789" }))[0], "Signed renewal application or no-change confirmation");
+});
+
+test("the intake as a quote saw it: corrections made after it was issued are undone from their audit rows (UX-094)", () => {
+  const issued = new Date("2026-11-01T12:00:00Z");
+  const now = { applicant: { name: "Renamed Co", state: "TX" }, loss_history: [{ date: "2025-01-01", description: "Fall", incurred: 90_000, status: "Open" }] } as unknown as SubmissionData;
+  const trail = [
+    { action: "submission.field_corrected", occurred_at: new Date("2026-10-30T00:00:00Z"), before: { "applicant.name": "Oldest Co" } },   // before the quote: kept
+    { action: "submission.field_corrected", occurred_at: new Date("2026-11-03T00:00:00Z"), before: { "applicant.name": "Middle Co" } },
+    { action: "submission.field_corrected", occurred_at: new Date("2026-11-02T00:00:00Z"), before: { "applicant.name": "Quoted Co" } },
+    { action: "submission.losses_corrected", occurred_at: new Date("2026-11-02T00:00:00Z"), before: { loss_history: [] } },
+    { action: "worksheet.input_changed", occurred_at: new Date("2026-11-02T00:00:00Z"), before: { gross_receipts: 1 } },
+  ];
+  const then = dataAtIssue(now, trail, issued);
+  assert.equal(then.applicant.name, "Quoted Co", "the first correction after issue holds what the quote saw");
+  assert.equal(then.applicant.state, "TX");
+  assert.deepEqual(then.loss_history, []);
+  assert.equal(now.applicant.name, "Renamed Co", "the file itself is untouched");
 });

@@ -29,16 +29,16 @@ export async function getInsured(id: string): Promise<InsuredRow | null> {
 }
 
 export async function submissionsForInsured(id: string) {
-  const { rows } = await customerDb.query<{ id: string; reference: string; status: string; kind: string; received_by: string; received_at: Date; class_code: string | null; receipts: string | null }>(
-    `SELECT id, reference, status, kind, received_by, received_at, data->'operations'->>'class_code' AS class_code,
+  const { rows } = await customerDb.query<{ id: string; reference: string; status: string; kind: string; received_by: string; received_at: Date; class_code: string | null; receipts: string | null; decline: { reason: string } | null }>(
+    `SELECT id, reference, status, kind, received_by, received_at, decline, data->'operations'->>'class_code' AS class_code,
             data->'operations'->>'gross_receipts' AS receipts
      FROM submissions WHERE insured_id = $1 ORDER BY received_at DESC`, [id]);
   return rows;
 }
 
 export async function quotesForInsured(id: string) {
-  const { rows } = await policyDb.query<{ id: string; quote_number: string; version: number; status: string; total: string; effective_date: string; issued_at: Date }>(
-    `SELECT id, quote_number, version, status, total, effective_date::text, issued_at
+  const { rows } = await policyDb.query<{ id: string; quote_number: string; version: number; status: string; total: string; effective_date: string; valid_until: string; issued_at: Date; closed: { reason: string } | null }>(
+    `SELECT id, quote_number, version, status, total, effective_date::text, valid_until::text, issued_at, closed
      FROM quotes WHERE insured_id = $1 ORDER BY issued_at DESC`, [id]);
   return rows;
 }

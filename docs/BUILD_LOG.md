@@ -1092,3 +1092,54 @@ read this to replay the build quickly.
 - **Dead ends / gotchas:**
   - **The race test reproduced the deadlock.** Before the fix it hung until the test's 20-second timeout; after, it finishes in about a tenth of a second. Four files raced at once make the interleaving near-certain.
   - **Check every function that touches the same rows when fixing a lock order.** Step-34 checked reopen against bind but not against decline.
+
+## step-35: Loss rows and "Looks right" on the intake, revised quotes that say what changed, and the rest of the UX backlog
+- **Prompt used:** "please complete all the outstanding UX recommendations"
+- **What was built:** All 17 open findings from the Nov 10 UX review (UX-054, UX-058, UX-082 to UX-085, UX-087 to UX-091, UX-093 to UX-098). The ones users will notice most:
+  - **Loss rows can be corrected (UX-058).** On an intake in review, each loss has an editable Incurred and Status and a Remove box, and a blank row adds a loss the documents missed. They save with the form. A corrected row reads "Corrected · read as $X Open" and an added one "Added by underwriter". The history records one `submission.losses_corrected` row holding the whole loss history before and after.
+  - **"Looks right" (UX-088).** A flagged value (documents disagree, inferred, low confidence) gets a Looks right box on the intake. Ticked and saved, it settles the doubt the way a correction does and reads "Confirmed by …". On the workbench, an assumed input or an inferred class gets "Confirmed with broker", which drops it from the warning. Both go in a new `confirmed_fields` column with who and when, and are audited as `submission.field_confirmed`.
+  - **A quote the file has moved on from says so everywhere (UX-097).**
+    - **Accepting a corrected intake** reports "Q-… v1 no longer matches the file: Named insured. Open the workbench to rate and issue v2."
+    - **The desk** swaps "Chase bind order" for "Issue revised quote".
+    - **The quote page** shows the same sentence and an amber "File changed since v1 · Issue v2 on the workbench →" in place of Bind.
+  - **Revised quotes keep the last version's subjectivities (UX-094)** and add only what the corrected file now suggests, shown as "Added for v2 because the file changed since v1: …". To compare, the file as it stood when v1 was issued is rebuilt from the audit trail.
+  - **Decline says what else it ends (UX-095).** The confirmation and the result name the quote it closes and, for a renewal, the policy it non-renews.
+  - **A drift notice on a quote that can't bind (UX-093)** says why (expired, closed) and points at v2 instead of "or bind v1 as issued". When only the name or address changed, it reads "total unchanged at $X" (UX-098).
+  - **Smaller ones:**
+    - **Undo a receipt.** A subjectivity marked received by mistake can be undone; it reopens with its due date (UX-084).
+    - **Reasons show in lists.** Submissions, Quotes and the customer page show a decline's or a close's reason (UX-089).
+    - **Lists say Expired** for an expired quote (UX-054).
+    - **The Book shows Non-renewed** (UX-085).
+    - **Loss ratios state their basis** under every table that shows one (UX-087).
+    - **Other needs a note** before the form sends (UX-083).
+    - **The last Clear says what's next:** quote or rate (UX-082).
+    - **The quote PDF's bind line** names the quote number and version (UX-090).
+    - **The workbench's notices** name the file in a heading and say "reopened for corrections" (UX-098).
+    - **The UX-091 and UX-096 slips:**
+      - **Workbench:** the class name follows the typed code.
+      - **Filters:** Open subjectivities and Mine combine.
+      - **Labels:** Save & accept intake is one label; "Close quote as not taken…" on the quote page, beside Revise when the quote has expired.
+      - **Declined files:** a quote closed by a decline says to reopen the file.
+      - **Accounting:** banners show once, and the tax reads "surplus lines tax".
+      - **Assistant:** the input shows focus.
+      - **Rate admin:** Discard draft is secondary, and results leave the address.
+      - **Search** shows premium for every policy.
+      - **Status words:** "non-renewed" is hyphenated, and the book page's pill says "renewal not started".
+- **Files:**
+  - **New:** `web/migrations/customer/008_confirmed_fields.sql`, `web/src/lib/quote-drift.ts`, `web/src/app/submissions/[id]/workbench/class-name-hint.tsx`.
+  - **Library:** `web/src/lib/{submission,submissions,referrals,worksheets,quote-terms,file-closure,dashboard,book-metrics,insureds,renewals,search,quote-pdf,text}.ts`.
+  - **Pages:** the intake, workbench, renewal, quote, quotes, submissions, policies, policy, book policy, book, desk, customer, search, accounting and assistant pages, `web/src/components/{ui,reason-form}.tsx`, `web/src/app/submissions/[id]/{action-form,issue-quote-form,status-chips}.tsx`, `services/rating/app/templates/{base,version}.html`.
+  - **Tests:** `web/src/lib/{persistence,referrals,submission,quote-terms,text}.test.ts`, `uat/tests/sandbox/10-intake.spec.ts`.
+- **Commit:** `step-35: loss rows and Looks right on the intake, revised quotes that say what changed, and the rest of the UX backlog`
+- **Decisions:**
+  - **A confirmation isn't a correction.** The value stays as read and the file records who vouched for it, so "corrected" still means changed. A value corrected in the same save isn't also recorded as confirmed.
+  - **Loss rows: amounts and status only.** A row's date and description stay as the documents read them, and a wrong row is removed rather than rewritten. One audit row holds both histories, which is what lets a later revision rebuild the file as a quote saw it.
+  - **A revision never drops a line.** The last version's subjectivities are kept as the underwriter left them; a line removed on purpose isn't suggested again. Only what today's facts suggest and the facts at issue didn't is added.
+  - **Only a live quote becomes "Issue revised quote".** An expired one keeps its own task and notice, which already point at a revision.
+  - **The intake's two accept buttons share a label,** so the UAT clicks the first.
+- **Dead ends / gotchas:**
+  - **Node's test runner strips TypeScript and refuses parameter properties.** `constructor(message, readonly field)` failed to load every test file that imported it; write the field out.
+  - **A sandbox run leaves its own rate version active.** After `scripts/uat.sh sandbox`, every workbench reads "Rating out of date" (2026.1 → uat.…) because the rate-admin test activated one. Save & rate before checking anything else there.
+  - **The sandbox's documents read cleanly,** so no file shows Looks right. To see it, mark a field inferred in the sandbox's customer database.
+  - **A test that depends on today's date drifts.** step-33's "seeded book at about 25%" now reads 27.3%, on the last commit too, because seeded policies have expired since Nov 3. It wasn't changed here.
+- **How to show it:** pick a quoted file with no open claims and reopen its intake. Add an open $250,000 loss, correct the named insured, then Save & accept intake. The message says the quote no longer matches, the desk says "Issue revised quote", and the quote page shows the amber link instead of Bind. On the workbench, clear the Large open claim referral: the quote form lists the adjuster's report under "Added for v2". On a file that already had an open claim, v1 had that line and nothing is added.

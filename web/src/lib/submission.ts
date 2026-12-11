@@ -1,7 +1,7 @@
 // The canonical submission schema (see samples/README.md and the ingestion
 // service's app/schema.py) plus helpers for the intake review screen.
 import { moneyExact } from "./format.ts";
-import { isIsoDate } from "./time.ts";
+import { isIsoDate, whenDate } from "./time.ts";
 
 export type FieldType = "str" | "state" | "states" | "int" | "money" | "pct" | "bool" | "date";
 export type FieldDef = { path: string; label: string; type: FieldType };
@@ -189,10 +189,64 @@ export function attention(path: string, value: Value, meta: FieldMeta | undefine
   return null;
 }
 
-/** `attention` for the intake screens: a correction settles a doubt, but it doesn't supply a field rating still needs (CR-048). */
-export function openAttention(path: string, value: Value, meta: FieldMeta | undefined, conflicted: boolean, corrected: boolean): string | null {
+/**
+ * `attention` for the intake screens: a correction settles a doubt, but it doesn't supply a field rating still needs (CR-048).
+ * `settled` is a correction, or the underwriter confirming the value as it stands (UX-088).
+ */
+export function openAttention(path: string, value: Value, meta: FieldMeta | undefined, conflicted: boolean, settled: boolean): string | null {
   const reason = attention(path, value, meta, conflicted);
-  return corrected && reason !== "Required for rating" ? null : reason;
+  return settled && reason !== "Required for rating" ? null : reason;
+}
+
+/** Who checked a flagged value and found it right (UX-088), by field path. */
+export type Confirmations = Record<string, { by: string; at: string }>;
+
+/** A loss-row value the form sent that can't be stored; `field` is the input it came from (UX-058). */
+export class LossInputError extends Error {
+  readonly field: string;
+  constructor(message: string, field: string) { super(message); this.field = field; }
+}
+
+const LOSS_KEY = /^loss\.(\d+|new)\.(date|description|incurred|status|remove)$/;
+export const LOSS_STATUSES = ["Open", "Closed"];
+const lossDate = (d: string) => (isIsoDate(d) ? whenDate(d) : d);
+const lossName = (l: Loss) => `${lossDate(l.date)} ${l.description}`.trim();
+
+/**
+ * The loss history as a reopened intake's form sent it (UX-058): each row's incurred and status, rows ticked to remove,
+ * and one new row. A row's date and description stay as read. Returns the rows and one line per row that changed.
+ */
+export function lossesFromForm(rows: Loss[], form: Record<string, string>): { rows: Loss[]; changes: string[] } {
+  if (!Object.keys(form).some((k) => LOSS_KEY.test(k))) return { rows, changes: [] };
+  const amount = (raw: string, field: string, label: string) => {
+    const n = Number(raw.replace(/[$,\s]/g, ""));
+    if (!raw.trim() || !Number.isFinite(n) || n < 0) throw new LossInputError(`${label}: "${raw.trim()}" is not an amount`, field);
+    return Math.round(n);
+  };
+  const out: Loss[] = [];
+  const changes: string[] = [];
+  rows.forEach((l, i) => {
+    const key = (f: string) => `loss.${i}.${f}`;
+    if (form[key("remove")] === "on") { changes.push(`${lossName(l)} removed`); return; }
+    const raw = form[key("incurred")];
+    const incurred = raw === undefined ? l.incurred : amount(raw, key("incurred"), `Loss of ${lossDate(l.date)}, incurred`);
+    const status = form[key("status")]?.trim() || l.status;
+    const moved = [
+      ...(incurred !== l.incurred ? [`${moneyExact(l.incurred)} → ${moneyExact(incurred)}`] : []),
+      ...(status !== l.status ? [`${l.status} → ${status}`] : []),
+    ];
+    if (moved.length) changes.push(`${lossName(l)}: ${moved.join(", ")}`);
+    out.push({ ...l, incurred, status });
+  });
+  const date = form["loss.new.date"]?.trim() ?? "", description = form["loss.new.description"]?.trim() ?? "", inc = form["loss.new.incurred"]?.trim() ?? "";
+  if (date || description || inc) {
+    if (!isIsoDate(date)) throw new LossInputError("New loss: use YYYY-MM-DD for its date", "loss.new.date");
+    if (!description) throw new LossInputError("New loss: say what happened", "loss.new.description");
+    const added: Loss = { date, description, incurred: amount(inc, "loss.new.incurred", "New loss, incurred"), status: form["loss.new.status"]?.trim() || "Open" };
+    out.push(added);
+    changes.push(`${lossName(added)} added (${moneyExact(added.incurred)}, ${added.status})`);
+  }
+  return { rows: out, changes };
 }
 
 export function formatValue(type: FieldType, v: Value): string {

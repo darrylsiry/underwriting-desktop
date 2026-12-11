@@ -213,3 +213,23 @@ test("an experience credit refers, so it has a reason on file; a debit or none d
   const flag = referralFlags(withMod(0.8)).find((f) => f.code === "EXPERIENCE_MOD")!;
   assert.match(flag.detail, /0\.80.*20% credit/);
 });
+
+test("a value confirmed with the broker is no longer an assumption or an inference (UX-088)", () => {
+  const stated = { class_code: "98304", gross_receipts: 900_000, states: ["AZ"], residential_pct: 100, max_height_ft: null, subcontracted_pct: null, subcontractor_coi_required: null };
+  const data = { ...ctx().data, operations: stated, policy: { occurrence_limit: 1_000_000, aggregate_limit: 2_000_000 }, applicant: { state: "AZ", years_in_business: 14 } } as unknown as SubmissionData;
+  const c = ctx({ data, inputs: inputsFromSubmission(data) });
+  const height = referralFlags({ ...c, confirmedFields: ["operations.max_height_ft"] })[0];
+  assert.doesNotMatch(height.detail, /max height/);
+  assert.match(height.detail, /subcontracted 0%/);
+  assert.deepEqual(codes({ ...c, confirmedFields: ["operations.max_height_ft", "operations.subcontracted_pct", "operations.subcontractor_coi_required"] }), []);
+
+  const inferred = ctx({
+    inputs: { ...inputs, class_code: "98304" },
+    extraction: {
+      fields: { "operations.class_code": { value: "98304", confidence: 0.85, method: "claude", basis: "inferred", source_document: "a.eml", snippet: "residential painting" } },
+      documents: [{ filename: "a.eml", doc_type: "loss_run", parent: null, method: "claude" }],
+    },
+  });
+  assert.deepEqual(codes(inferred), ["warn:CLASS_INFERRED"]);
+  assert.deepEqual(codes({ ...inferred, confirmedFields: ["operations.class_code"] }), []);
+});

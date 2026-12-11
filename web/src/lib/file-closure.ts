@@ -1,12 +1,13 @@
 // How a file ends without a bind (UX-068): a submission declined, a quote closed as not taken, a policy
 // non-renewed. Each needs a reason and leaves an audit row, and each can be undone. Also the two
-// corrections to a file after the fact: reopening intake (UX-058) and marking a subjectivity received (UX-051).
+// corrections to a file after the fact: reopening intake (UX-058) and marking a subjectivity received (UX-051), or back to open (UX-084).
 // The audit trail lives in the policy database, so a change in the customer database writes it before COMMIT.
 
 import type { PoolClient } from "pg";
 import { audit } from "./audit";
 import { customerDb, policyDb } from "./db";
 import { DECLINE_CLOSE_PREFIX } from "./stage.ts";
+import { statusText } from "./text.ts";
 import { whenDate } from "./time";
 import type { RenewalStatus } from "./renewals";
 import type { SubmissionRow } from "./submissions";
@@ -68,19 +69,34 @@ const boundAs = async (submissionId: string, db: { query: PoolClient["query"] } 
 const renewalTable = (source: "book" | "desktop") => (source === "book" ? "book_policies" : "policies");
 const renewalEntity = (source: "book" | "desktop") => (source === "book" ? "book_policy" as const : "policy" as const);
 
+/** What else a decline ends (UX-095): the live quote, and for a renewal the expiring policy. The confirmation and the result both say it. */
+export function declineEffects(sub: Pick<SubmissionRow, "kind" | "renewal_of">, latest: { quote_number: string; version: number; status: string } | undefined): string[] {
+  return [
+    ...(latest?.status === "issued" ? [`${latest.quote_number} v${latest.version} closes as not taken`] : []),
+    ...(sub.kind === "renewal" && sub.renewal_of ? [`${sub.renewal_of.policy_number} is marked non-renewed`] : []),
+  ];
+}
+
+/** The question before a decline, naming everything it ends (UX-095). */
+export const declineConfirmText = (sub: Pick<SubmissionRow, "reference" | "kind" | "renewal_of">, latest: { quote_number: string; version: number; status: string } | undefined) => {
+  const also = declineEffects(sub, latest);
+  return `Decline ${sub.reference}? It leaves your desk and stays searchable with its history.${also.length ? ` Also: ${also.join("; ")}.` : ""}`;
+};
+
 /**
  * Decline a submission. It leaves the desk and stays searchable with its history. A live quote closes with
  * it, and declining a renewal non-renews the policy it came from, so neither is left waiting on nothing.
+ * Returns what else it ended, in the words of the result message (UX-095).
  */
-export async function declineSubmission(sub: SubmissionRow, input: { reason?: string; note?: string }, actor: string): Promise<void> {
+export async function declineSubmission(sub: SubmissionRow, input: { reason?: string; note?: string }, actor: string): Promise<string[]> {
   const closure = closureOf(input, DECLINE_REASONS, actor);
-  await transaction(policyDb, async (policyClient) => {
+  return transaction(policyDb, async (policyClient) => {
     // Checked under the file's locks, so a bind in flight is either seen here or finds its quote closed (CR-182).
     await holdFile(policyClient, sub.id);
     const policy = await boundAs(sub.id, policyClient);
     if (policy) throw new Error(`${sub.reference} is bound as ${policy}, so it can't be declined`);
     // The customer side commits first and the policy side straight after, as in reopenIntake (CR-220).
-    await transaction(customerDb, async (customer) => {
+    return transaction(customerDb, async (customer) => {
       await boundedWait(customer);
       const was = (await customer.query<{ status: SubmissionRow["status"] }>("SELECT status FROM submissions WHERE id = $1 FOR UPDATE", [sub.id])).rows[0]?.status;
       if (was === "declined") throw new Error(`${sub.reference} is already declined`);
@@ -101,6 +117,7 @@ export async function declineSubmission(sub: SubmissionRow, input: { reason?: st
         ...(exp && released ? [{ actor, action: "renewal.non_renewed", entityType: renewalEntity(exp.source), entityId: exp.policy_id,
           summary: `${exp.policy_number}: non-renewed, ${sub.reference} declined (${closure.reason})`, before: { renewal_status: "in_progress" }, after: { renewal_status: "non_renewed", reason: closure.reason } }] : []),
       ], policyClient);
+      return [...closed.map((q) => `${q.quote_number} v${q.version} closed as not taken`), ...(exp && released ? [`${exp.policy_number} marked non-renewed`] : [])];
     });
   });
 }
@@ -157,7 +174,7 @@ export async function closeQuote(quoteId: string, input: { reason?: string; note
     const q = (await client.query<{ status: string; quote_number: string; version: number; submission_id: string }>(
       "SELECT status, quote_number, version, submission_id FROM quotes WHERE id = $1 FOR UPDATE", [quoteId])).rows[0];
     if (!q) throw new Error("Quote not found");
-    if (q.status !== "issued") throw new Error(`${q.quote_number} v${q.version} is ${q.status.replace("_", " ")}, so it can't be closed`);
+    if (q.status !== "issued") throw new Error(`${q.quote_number} v${q.version} is ${statusText(q.status)}, so it can't be closed`);
     await client.query("UPDATE quotes SET status = 'not_taken', closed = $2 WHERE id = $1", [quoteId, closure]);
     await audit([{ actor, action: "quote.not_taken", entityType: "quote", entityId: quoteId,
       summary: `${q.quote_number} v${q.version}: closed as not taken (${closure.reason})`, before: { status: "issued" }, after: { status: "not_taken", reason: closure.reason, note: closure.note } }], client);
@@ -176,7 +193,7 @@ export async function nonRenewPolicy(source: "book" | "desktop", id: string, inp
     const p = await lockRenewal(client, source, id);
     if (!p) throw new Error("Policy not found");
     if (p.renewal_submission_id) throw new Error(`${p.policy_number} has a renewal started; decline that submission to end it`);
-    if (p.renewal_status === "non_renewed" || p.renewal_status === "renewed") throw new Error(`${p.policy_number} is already ${p.renewal_status.replace("_", " ")}`);
+    if (p.renewal_status === "non_renewed" || p.renewal_status === "renewed") throw new Error(`${p.policy_number} is already ${statusText(p.renewal_status)}`);
     await client.query(`UPDATE ${renewalTable(source)} SET renewal_status = 'non_renewed', non_renewal = $2 WHERE id = $1`, [id, closure]);
     await audit([{ actor, action: "renewal.non_renewed", entityType: renewalEntity(source), entityId: id,
       summary: `${p.policy_number}: marked non-renewed (${closure.reason})`, before: { renewal_status: p.renewal_status }, after: { renewal_status: "non_renewed", reason: closure.reason, note: closure.note } }], client);
@@ -208,5 +225,26 @@ export async function markSubjectivityReceived(policyId: string, index: number, 
     await client.query("UPDATE policies SET subjectivities = $2 WHERE id = $1", [policyId, JSON.stringify(next)]);
     await audit([{ actor, action: "policy.subjectivity_received", entityType: "policy", entityId: policyId,
       summary: `${p.policy_number}: "${item.text}" received`, before: { status: "open", due_date: item.due_date }, after: { status: "received" } }], client);
+  });
+}
+
+/** Undo a receipt marked by mistake (UX-084): the item is open again with the due date it had, and its chase task returns. */
+export async function reopenSubjectivity(policyId: string, index: number, actor: string): Promise<void> {
+  await transaction(policyDb, async (client) => {
+    const p = (await client.query<{ policy_number: string; subjectivities: { text: string; status: string; due_date: string | null; received_at?: string; received_by?: string }[] }>(
+      "SELECT policy_number, subjectivities FROM policies WHERE id = $1 FOR UPDATE", [policyId])).rows[0];
+    if (!p) throw new Error("Policy not found");
+    const item = p.subjectivities[index];
+    if (!item) throw new Error(`${p.policy_number} has no such subjectivity`);
+    if (item.status !== "received") throw new Error(`"${item.text}" is already open`);
+    // Received at bind, it never had a due date; it gets the one the others had at bind.
+    const due = item.due_date ?? p.subjectivities.find((s) => s.due_date)?.due_date ?? null;
+    if (!due) throw new Error(`"${item.text}" was received at bind and has no due date to go back to`);
+    const next = p.subjectivities.map((s, i) =>
+      i === index ? { text: s.text, status: "open", due_date: due } : s);   // received_at/by go with the receipt
+    await client.query("UPDATE policies SET subjectivities = $2 WHERE id = $1", [policyId, JSON.stringify(next)]);
+    await audit([{ actor, action: "policy.subjectivity_reopened", entityType: "policy", entityId: policyId,
+      summary: `${p.policy_number}: "${item.text}" back to open, marked received by mistake`,
+      before: { status: "received", received_by: item.received_by ?? null }, after: { status: "open", due_date: due } }], client);
   });
 }

@@ -56,7 +56,8 @@ export async function renderQuotePdf(q: QuoteDocument): Promise<Uint8Array> {
     total: q.total,
     period: `${usDate(q.effectiveDate)} to ${usDate(q.expirationDate)}`,
     limits: [occurrence && `${money(occurrence.amount)} ${occurrence.label.toLowerCase()}`, aggregate && `${money(aggregate.amount)} ${aggregate.label.toLowerCase()}`, q.deductible ? `${money(q.deductible)} deductible` : "no deductible"].filter(Boolean).join("  ·  "),
-    toBind: `To bind: confirm acceptance with ${q.issuedBy} by ${usDate(q.validUntil)}.`,
+    // UX-090: who and how the broker accepts, without a login name; the reference ties the acceptance to this version. Fits the box at 9pt.
+    toBind: `To bind: confirm acceptance to Underwriting Desktop Specialty by ${usDate(q.validUntil)}, quoting ${q.quoteNumber} v${q.version}.`,
   });
   parties(w, "Named insured and producer", [q.insuredName, ...q.insuredAddress], q.producer);
 

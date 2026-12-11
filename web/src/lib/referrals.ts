@@ -12,6 +12,8 @@ export type ReferralContext = {
   data: SubmissionData;
   extraction: Pick<Extraction, "fields" | "documents">;
   correctedFields: string[];
+  /** Values the underwriter confirmed without changing (UX-088): they settle an inference or an assumption like a correction. */
+  confirmedFields?: string[];
   inputs: RatingInputs;
   schedule: ScheduleItem[];
   /** A renewal's claim totals from the expiring policy. A prior-system policy has these and no individual loss rows (CR-101). */
@@ -57,9 +59,12 @@ export function clearanceStatus(flag: Flag, clearance: Clearance | undefined, bo
   return bound || clearance.detail === flag.detail ? "cleared" : "stale";
 }
 
-/** Which inputs rest on an assumption, not the submission: the warning and the workbench's tags read this, so they can't disagree (UX-077). */
-export const assumedInputs = (data: SubmissionData, inputs: RatingInputs) =>
-  ASSUMED_LABELS.filter(({ key }) => data.operations?.[key] == null && inputs[key] === ASSUMED_INPUTS[key]);
+/**
+ * Which inputs rest on an assumption, not the submission: the warning and the workbench's tags read this, so they can't disagree (UX-077).
+ * One the underwriter confirmed with the broker is no longer an assumption (UX-088).
+ */
+export const assumedInputs = (data: SubmissionData, inputs: RatingInputs, confirmed: string[] = []) =>
+  ASSUMED_LABELS.filter(({ key }) => data.operations?.[key] == null && inputs[key] === ASSUMED_INPUTS[key] && !confirmed.includes(`operations.${key}`));
 
 const ASSUMED_LABELS: { key: keyof typeof ASSUMED_INPUTS; text: string }[] = [
   { key: "max_height_ft", text: "max height 0 ft" },
@@ -138,7 +143,7 @@ export function referralFlags(ctx: ReferralContext): Flag[] {
   }
 
   // The assumptions are the lowest-rated bands and can never trip HEIGHT or UNINSURED_SUBS, so they aren't silent (CR-112).
-  const assumed = assumedInputs(data, inputs);
+  const assumed = assumedInputs(data, inputs, ctx.confirmedFields);
   if (assumed.length) {
     add("ASSUMED_INPUTS", "warn", "Inputs assumed, not stated",
       `Not stated in the submission, so rated as: ${assumed.map((a) => a.text).join(", ")}. Confirm with the broker.`);
@@ -151,7 +156,8 @@ export function referralFlags(ctx: ReferralContext): Flag[] {
   // The warning is about the class Claude inferred; once the underwriter corrected it (on intake or
   // by changing the class on the workbench) it no longer applies (CR-055).
   const classMeta = ctx.extraction.fields["operations.class_code"];
-  if (classMeta?.basis === "inferred" && !ctx.correctedFields.includes("operations.class_code") && String(classMeta.value) === inputs.class_code) {
+  const vouched = ctx.correctedFields.includes("operations.class_code") || !!ctx.confirmedFields?.includes("operations.class_code");   // UX-088
+  if (classMeta?.basis === "inferred" && !vouched && String(classMeta.value) === inputs.class_code) {
     add("CLASS_INFERRED", "warn", "Class code inferred", `Class ${classMeta.value} was inferred from "${classMeta.snippet}"; confirm with the broker`);
   }
   // Loss runs are asked for whether or not tenure is known; a younger business is asked for all of its years (CR-062).

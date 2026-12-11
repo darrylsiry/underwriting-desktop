@@ -1,3 +1,4 @@
+import { Flash } from "@/components/flash";
 import { moneyCents as money } from "@/lib/format";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -72,8 +73,7 @@ export default async function AccountingPage({ searchParams }: { searchParams: P
         </div>
       </div>
 
-      {p.msg && <p className="mt-4 rounded bg-emerald-50 px-3 py-2 text-sm text-emerald-700">{p.msg}</p>}
-      {p.error && <p className="mt-4 rounded bg-rose-50 px-3 py-2 text-sm text-rose-700">{p.error}</p>}
+      <Flash msg={p.msg} error={p.error} />{/* UX-091: shown once, like every other page's result */}
       {/* UX-022: the push just made, confirmed on the page; the file follows on its own. */}
       {justPushed !== null && (
         <p className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800" role="status">
@@ -161,7 +161,7 @@ export default async function AccountingPage({ searchParams }: { searchParams: P
             <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 border-b border-slate-200 bg-slate-50 px-4 py-2">
               <h2 className="text-sm font-semibold">{periodLabel(g.period)} <span className="font-mono text-xs font-normal text-slate-500">{g.period}</span></h2>
               <span className="text-xs text-slate-500">{g.totals.journals} journal{g.totals.journals === 1 ? "" : "s"}</span>
-              <span className="ml-auto text-xs text-slate-600">written premium {money(g.totals.premium)} · fees {money(g.totals.fee)} · SL tax {money(g.totals.tax)} · debits {money(g.totals.debit)} = credits {money(g.totals.credit)}</span>
+              <span className="ml-auto text-xs text-slate-600">written premium {money(g.totals.premium)} · fees {money(g.totals.fee)} · surplus lines tax {money(g.totals.tax)} · debits {money(g.totals.debit)} = credits {money(g.totals.credit)}</span>
             </div>
             <table className="w-full text-sm">
               <thead className="text-left text-xs text-slate-500">

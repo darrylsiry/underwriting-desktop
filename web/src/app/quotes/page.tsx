@@ -101,7 +101,7 @@ export default async function QuotesPage({ searchParams }: { searchParams: Promi
                 <td className="px-4 py-2 text-right tabular-nums">{money(q.premium)}</td>
                 <td className="px-4 py-2 text-right font-medium tabular-nums">{money(q.total)}</td>
                 <td className="px-4 py-2 text-xs">{q.rate_version}</td>
-                <td className="px-4 py-2"><Pill status={quoteState(q, today)} /></td>
+                <td className="px-4 py-2"><Pill status={quoteState(q, today)} />{q.closed && <span className="mt-0.5 block text-xs text-slate-500">{q.closed.reason}</span>/* UX-089 */}</td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs tabular-nums">{whenDate(q.valid_until)}{q.status === "issued" && <span className="ml-2"><DaysChip days={daysUntil(q.valid_until, today)} /></span>}</td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs text-slate-500">{q.issued_by}, <time dateTime={iso(q.issued_at)}>{when(q.issued_at)}</time></td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs">

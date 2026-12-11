@@ -17,7 +17,9 @@ import { quotesForSubmission } from "@/lib/quotes";
 import { renewalOfPolicy } from "@/lib/renewals";
 import { listDocuments } from "@/lib/submissions";
 import { todayIso } from "@/lib/time";
-import { markReceivedAction, nonRenewAction, reverseNonRenewalAction, startRenewalAction } from "../actions";
+import { quoteState } from "@/lib/bind-rules";
+import { statusText } from "@/lib/text";
+import { markReceivedAction, nonRenewAction, reverseNonRenewalAction, startRenewalAction, undoReceivedAction } from "../actions";
 import { StartRenewalForm } from "../start-renewal-form";
 
 export const dynamic = "force-dynamic";
@@ -53,12 +55,12 @@ export default async function PolicyPage({ params, searchParams }: Props) {
     { group: "Policy", title: `Policy document ${p.policy_number}`, detail: `bound ${when(p.bound_at)} by ${p.bound_by}`, href: `/policies/${p.id}/policy` },
     { group: "Policy", title: `Binder ${p.binder_number}`, detail: "temporary evidence of coverage", href: `/policies/${p.id}/binder` },
     ...quotes.flatMap((q) => [
-      { group: "Quote", title: `Quote ${q.quote_number} v${q.version}`, detail: `${q.status} · ${money(q.total)} · issued ${when(q.issued_at)}`, href: `/quotes/${q.id}/pdf` },
+      { group: "Quote", title: `Quote ${q.quote_number} v${q.version}`, detail: `${statusText(quoteState(q, today))} · ${money(q.total)} · issued ${when(q.issued_at)}`, href: `/quotes/${q.id}/pdf` },
       ...(q.has_memo ? [{ group: "Quote", title: `Renewal memo for ${q.quote_number} v${q.version}`, detail: "to the insured: what changed and why", href: `/quotes/${q.id}/memo` }] : []),
     ]),
     ...uploads.map((d) => ({ group: "Submission", title: d.filename, detail: `${Math.ceil(d.size / 1024)} KB as received`, href: `/submissions/${p.submission_id}/documents/${d.id}` })),
     ...(renewal?.quotes ?? []).flatMap((q) => [
-      { group: "Renewal", title: `Renewal quote ${q.quote_number} v${q.version}`, detail: `${q.status} · ${money(q.total)}`, href: `/quotes/${q.id}/pdf` },
+      { group: "Renewal", title: `Renewal quote ${q.quote_number} v${q.version}`, detail: `${statusText(quoteState(q, today))} · ${money(q.total)}`, href: `/quotes/${q.id}/pdf` },
       ...(q.has_memo ? [{ group: "Renewal", title: `Renewal memo for ${q.quote_number} v${q.version}`, detail: "to the insured: what changed and why", href: `/quotes/${q.id}/memo` }] : []),
     ]),
     ...(renewal?.policy ? [
@@ -121,6 +123,8 @@ export default async function PolicyPage({ params, searchParams }: Props) {
                     {overdue ? `overdue by ${-daysUntil(s.due_date!, today)}d` : `due ${whenDate(s.due_date!)}`}
                   </span>}
                   {s.received_at && <span className="text-xs text-slate-500">received {whenDate(s.received_at)} by {s.received_by}</span>}
+                  {/* UX-084: a receipt marked on the wrong row can be undone; one received at bind is part of the binder. */}
+                  {s.received_at && <form action={undoReceivedAction.bind(null, p.id, i)}><SubmitButton pending="Undoing…" className="text-xs text-indigo-600 hover:underline">Undo</SubmitButton></form>}
                   {s.status === "open"
                     ? <form action={markReceivedAction.bind(null, p.id, i)}><SubmitButton pending="Saving…" className="rounded border border-slate-300 px-2 py-0.5 text-xs hover:bg-slate-50">Mark received</SubmitButton></form>
                     : <Pill status={s.status} />}
@@ -133,7 +137,7 @@ export default async function PolicyPage({ params, searchParams }: Props) {
         <ProducerCard producer={producerOf(p.terms)} subject={open.length ? `${p.policy_number}: open subjectivities` : p.policy_number} />
 
         {/* UX-023: when it expires, whether a renewal is due yet, and a confirm before one is created. */}
-        <Section title={`Renewal · ${p.renewal_status.replace("_", " ")}`}>
+        <Section title={`Renewal · ${statusText(p.renewal_status)}`}>
           <div className="p-4 text-sm">
             {p.renewal_status === "non_renewed" && p.non_renewal ? (
               <>
@@ -169,7 +173,7 @@ export default async function PolicyPage({ params, searchParams }: Props) {
                     {renewal.quotes.map((q) => (
                       <li key={q.id} className={`flex items-center gap-2 ${q.status === "superseded" ? "text-slate-500" : ""}`}>
                         <Link href={`/quotes/${q.id}`} className="font-mono text-xs text-indigo-600 hover:underline">{q.quote_number} v{q.version}</Link>{/* UX-013 */}
-                        <Pill status={q.status} />
+                        <Pill status={quoteState(q, today)} />{/* UX-054 */}
                         <span className="ml-auto tabular-nums">{money(q.total)}</span>
                       </li>
                     ))}
