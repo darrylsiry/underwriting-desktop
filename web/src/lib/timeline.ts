@@ -2,6 +2,7 @@ import { customerDb, policyDb } from "./db";
 import { RATING_TIMEOUT_MS } from "./rating-api";
 import { RATING_SERVICE_URL } from "./services";
 import type { ExpiringPolicy } from "./renewal-compare";
+import { renewalEntity } from "./renewal-data.ts";
 import { DISPLAY_TIME_ZONE, isIsoDate } from "./time";
 import {
   fromDesktop, fromRateAdmin, fromRating, isSubmissionId, merge, onPage, pageEnd,
@@ -77,7 +78,7 @@ export async function loadTimeline(submissionId?: string, range: TimelineRange =
          AND ($3::text IS NULL OR correlation_id::text = $3)
        ORDER BY occurred_at DESC, id DESC LIMIT ${LIMIT}`,
       [entities.map((e) => e[0]), entities.map((e) => e[1]), correlation,
-       exp ? (exp.source === "book" ? "book_policy" : "policy") : null, exp?.policy_id ?? null])).rows;
+       exp ? renewalEntity(exp.source) : null, exp?.policy_id ?? null])).rows;
     const prefixes = [sub.reference, ...new Set(quotes.rows.map((q) => q.quote_number)), ...(exp ? [`${exp.policy_number} expiring`] : [])];
     if (!correlation) {
       ratingRows = (await Promise.all(prefixes.map((p) =>

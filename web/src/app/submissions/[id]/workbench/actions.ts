@@ -7,7 +7,7 @@ import { confirmFields, getSubmission } from "@/lib/submissions";
 import { currentUser } from "@/lib/user";
 import { bindQuote } from "@/lib/policies";
 import { issueQuote, issuedQuoteHref, type QuoteRow } from "@/lib/quotes";
-import { FieldError, StaleWorksheetError } from "@/lib/worksheet";
+import { FieldError, StaleWorksheetError, formField } from "@/lib/worksheet";
 import { clearReferral, getWorksheet, money, readiness, recentRateVersion, saveAndRate } from "@/lib/worksheets";
 import type { FormState } from "../action-form";
 
@@ -38,7 +38,7 @@ export async function saveAndRateAction(id: string, _prev: FormState, form: Form
     const rating = await saveAndRate(confirmed ? (await getSubmission(id))! : sub, values, await currentUser());
     msg = `${confirmed ? `Confirmed ${confirmed} value${confirmed === 1 ? "" : "s"} with the broker. ` : ""}Rated: ${money(rating.premium)} premium, ${money(rating.total)} total`;
   } catch (err) {
-    if (err instanceof FieldError) return { error: err.message, field: err.field, values };
+    if (err instanceof FieldError) return { error: err.message, field: formField(err.field, values), values };
     if (err instanceof StaleWorksheetError) return { error: err.message, values };   // CR-017: what they typed stays on screen
     back(id, { error: (err as Error).message });
   }

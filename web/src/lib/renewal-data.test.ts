@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExpiringPolicy } from "./renewal-compare";
-import { renewalSubmissionData } from "./renewal-data.ts";
+import { renewalEntity, renewalSubmissionData, renewalTable } from "./renewal-data.ts";
+import { readdirSync, readFileSync } from "node:fs";
 import type { SubmissionData } from "./submission";
 
 // CR-014: the submission a renewal starts from. What it carries decides which referrals can fire.
@@ -83,4 +84,15 @@ test("the original isn't changed by building the renewal", () => {
   const before = structuredClone(original);
   renewalSubmissionData(expiring(), original, "TX");
   assert.deepEqual(original, before);
+});
+
+test("which table and audit entity a renewal's expiring policy lives in is decided in one place (CR-190)", () => {
+  assert.equal(renewalTable("book"), "book_policies");
+  assert.equal(renewalTable("desktop"), "policies");
+  assert.equal(renewalEntity("book"), "book_policy");
+  assert.equal(renewalEntity("desktop"), "policy");
+  const lib = new URL("./", import.meta.url);
+  const elsewhere = readdirSync(lib).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts") && f !== "renewal-data.ts")
+    .filter((f) => /"book"\s*\?\s*"book_polic(ies|y)"/.test(readFileSync(new URL(f, lib), "utf8")));
+  assert.deepEqual(elsewhere, []);
 });

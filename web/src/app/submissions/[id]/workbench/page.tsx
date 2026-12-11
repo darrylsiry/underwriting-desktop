@@ -15,8 +15,8 @@ import { getSubmission } from "@/lib/submissions";
 import { todayIso } from "@/lib/time";
 import { currentUser } from "@/lib/user";
 import {
-  INPUT_DEFS, MAX_CATEGORY_PCT, SCHEDULE_CATEGORIES, UW_AUTHORITY_PCT, inputUnit, scheduleMod, scheduleTotal,
-  worksheetChips, worksheetFingerprint, type RatingInputs,
+  INPUT_DEFS, LIMITS_FIELD, MAX_CATEGORY_PCT, SCHEDULE_CATEGORIES, UW_AUTHORITY_PCT, inputUnit, limitsValue, scheduleMod, scheduleTotal,
+  worksheetChips, worksheetFingerprint, type RateTerms, type RatingInputs,
 } from "@/lib/worksheet";
 import { factorText } from "@/lib/format";
 import { Flash } from "@/components/flash";
@@ -25,7 +25,7 @@ import { DECLINE_REASONS, NOT_TAKEN_REASONS, closureText, declineConfirmText } f
 import { closeQuoteAction } from "@/app/quotes/[id]/actions";
 import { declineAction } from "../../actions";
 import { ClearReferralForm } from "./clear-referral-form";
-import { activeRateVersion, boundFlags, money, openWorksheet, rateableClasses, readiness } from "@/lib/worksheets";
+import { activeRateTerms, activeRateVersion, boundFlags, money, openWorksheet, rateableClasses, readiness } from "@/lib/worksheets";
 import { inputText, quoteDrift } from "@/lib/renewal-compare";
 import { expiringOf } from "@/lib/renewals";
 import { ActionCheckbox, ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, FieldMessage, WaitForSave, RatingFreshness } from "../action-form";
@@ -82,7 +82,9 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
   }
   const me = await currentUser();
   const ws = await openWorksheet(sub, me);
-  const classes = await rateableClasses();
+  const [classes, terms] = await Promise.all([rateableClasses(), activeRateTerms()]);
+  // CR-242: the limits as one choice of the pairs the active rates carry; the two inputs when the rates can't be read.
+  const pairs = terms?.limits.length ? terms : null;
   const { flags, openReferrals, rated, ready, staleRates } = readiness(sub, ws, await activeRateVersion());
   const trail = await auditTrail("submission", id);
   const history = trail.filter((h) => WORKSHEET_ACTIONS.has(h.action));
@@ -237,11 +239,14 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
             <fieldset disabled={!!policy} className="space-y-6 [&_input:disabled]:bg-slate-50 [&_input:disabled]:text-slate-700 [&_select:disabled]:bg-slate-50 [&_select:disabled]:text-slate-700">{/* UX-037; UX-047: quiet the controls, not the labels */}
             <Card title="Rating inputs">
               <div className="grid gap-x-6 gap-y-3 p-4 sm:grid-cols-2">
-                {INPUT_DEFS.map((d) => (
+                {INPUT_DEFS.map((d) => d.key === "aggregate_limit" && pairs ? null : (
                   <label key={d.key} className="flex flex-col gap-1 text-xs text-slate-500">
                     {/* UX-029: the input shows the unit, so the label does not repeat it. */}
-                    {inputUnit(d) ? d.label.replace(/\s*%$|\s*\(ft\)$/, "") : d.label}
-                    {d.kind === "bool" ? (
+                    {d.key === "occurrence_limit" && pairs ? "Limits (each occurrence / aggregate)" : inputUnit(d) ? d.label.replace(/\s*%$|\s*\(ft\)$/, "") : d.label}
+                    {d.key === "occurrence_limit" && pairs ? <>
+                      <LimitsSelect terms={pairs} inputs={shownInputs} />
+                      <FieldMessage name={LIMITS_FIELD} />
+                    </> : d.kind === "bool" ? (
                       <ActionSelect name={d.key} saved={shownInputs[d.key] ? "yes" : "no"} className="rounded border px-2 py-1.5 text-sm text-slate-900">
                         <option value="yes">yes</option><option value="no">no</option>
                       </ActionSelect>
@@ -267,8 +272,9 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                       {confirmations["operations.class_code"] && <span className="text-[11px] text-emerald-700">confirmed by {confirmations["operations.class_code"].by}</span>}
                     </>}
                     {exp && (() => {
-                      const was = inputText(d.key, exp.rating_inputs[d.key]);
-                      const changed = was !== inputText(d.key, shownInputs[d.key]);
+                      const text = (i: RatingInputs) => d.key === "occurrence_limit" && pairs ? limitsText(i) : inputText(d.key, i[d.key]);
+                      const was = text(exp.rating_inputs);
+                      const changed = was !== text(shownInputs);
                       return <span className={`text-[11px] ${changed ? "font-medium text-amber-700" : "text-slate-500"}`}>expiring: {was}</span>;
                     })()}
                   </label>
@@ -457,6 +463,25 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
         </div>
       </ActionFormProvider>
     </main>
+  );
+}
+
+const limitsText = (i: RatingInputs) => `${inputText("occurrence_limit", i.occurrence_limit)} / ${inputText("aggregate_limit", i.aggregate_limit)}`;
+
+/**
+ * CR-242: the limit pairs the active rates carry, as one select. A pair they don't carry (one read off a submission,
+ * say) stays on the list, marked, so the form shows what's on file and Save & rate says why it can't be rated.
+ */
+function LimitsSelect({ terms, inputs }: { terms: RateTerms; inputs: RatingInputs }) {
+  const current = limitsValue(inputs.occurrence_limit, inputs.aggregate_limit);
+  const carried = terms.limits.some(([o, a]) => limitsValue(o, a) === current);
+  return (
+    <ActionSelect name={LIMITS_FIELD} saved={current} className="rounded border px-2 py-1.5 text-sm text-slate-900">
+      {!carried && <option value={current}>{limitsText(inputs)} (not on rates {terms.version})</option>}
+      {terms.limits.map(([o, a]) => (
+        <option key={limitsValue(o, a)} value={limitsValue(o, a)}>{limitsText({ ...inputs, occurrence_limit: o, aggregate_limit: a })}</option>
+      ))}
+    </ActionSelect>
   );
 }
 

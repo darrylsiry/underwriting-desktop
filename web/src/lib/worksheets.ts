@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 import { moneyExact as money } from "./format";
 import { audit } from "./audit";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
 import { memoFor } from "./memo-for";
 import { clearanceAudit, clearanceStatus, referralFlags, type Flag } from "./referrals";
 import { RATING_TIMEOUT_MS, RatingServiceError, rateOn, rateVersionId } from "./rating-api";
@@ -35,20 +35,7 @@ export type WorksheetRow = {
  * `fn` in one customer-database transaction. The audit trail is in the other database, so it can't share it:
  * write the audit inside `fn`, under the row lock and before COMMIT, so a failure leaves no unaudited change (CR-017, CR-144).
  */
-async function inTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await customerDb.connect();
-  try {
-    await client.query("BEGIN");
-    const result = await fn(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
-}
+const inTransaction = <T>(fn: (client: PoolClient) => Promise<T>): Promise<T> => withTransaction(customerDb, fn);
 
 export async function getWorksheet(submissionId: string): Promise<WorksheetRow | null> {
   const { rows } = await customerDb.query<WorksheetRow>("SELECT * FROM worksheets WHERE submission_id = $1", [submissionId]);

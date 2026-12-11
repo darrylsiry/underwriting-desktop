@@ -2,9 +2,9 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { FIELD_DEFS, LossInputError, MAX_UPLOAD_BYTES, UPLOAD_TOO_LARGE, fieldLabel, fromInput, getPath, isEmpty, lossesFromForm, sameValue, setPath, type SubmissionData } from "@/lib/submission";
+import { FIELD_DEFS, LossInputError, MAX_UPLOAD_BYTES, UPLOAD_TOO_LARGE, fieldLabel, fromInput, getPath, isEmpty, lossesFromForm, setPath, type SubmissionData } from "@/lib/submission";
 import { declineSubmission, reopenDeclined, reopenIntake } from "@/lib/file-closure";
-import { acceptSubmission, confirmFields, getSubmission, missingForRating, receiveSubmission, saveReview } from "@/lib/submissions";
+import { acceptSubmission, confirmFields, correctedInForm, getSubmission, missingForRating, receiveSubmission, saveReview } from "@/lib/submissions";
 import { driftText, liveQuoteDrift } from "@/lib/quote-drift";
 import { currentUser } from "@/lib/user";
 import type { FormState } from "./[id]/action-form";
@@ -117,9 +117,7 @@ export async function reviewAction(id: string, _prev: FormState, form: FormData)
   let confirmed = 0;
   try {
     changed = await saveReview(id, values, await currentUser(), String(form.get("_fingerprint") ?? ""));
-    const corrected = new Set(FIELD_DEFS.filter((d) => d.path in values).filter((d) => {
-      try { return !sameValue(fromInput(d, values[d.path]), getPath(sub.data, d.path)); } catch { return false; }
-    }).map((d) => d.path));
+    const corrected = correctedInForm(values, sub.data);
     confirmed = await confirmFields(id, confirming.filter((p) => !corrected.has(p)), await currentUser());
   } catch (err) {
     return { error: (err as Error).message, field: err instanceof LossInputError ? err.field : undefined, values };

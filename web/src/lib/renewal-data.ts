@@ -3,6 +3,12 @@ import { addYears, producerOf } from "./quote-terms.ts";
 import type { ExpiringPolicy } from "./renewal-compare";
 import type { SubmissionData, Value } from "./submission";
 
+/** Where a renewal's expiring policy lives: the prior system's book, or a policy bound on the desk. */
+export type RenewalSource = "book" | "desktop";
+/** Its table and its audit trail's entity type, decided here only (CR-190). */
+export const renewalTable = (source: RenewalSource) => (source === "book" ? "book_policies" : "policies");
+export const renewalEntity = (source: RenewalSource) => (source === "book" ? "book_policy" as const : "policy" as const);
+
 /** The canonical submission for a renewal: the expiring terms rolled forward one year. */
 export function renewalSubmissionData(exp: ExpiringPolicy, original: SubmissionData | null, homeState: string): SubmissionData {
   const inputs = exp.rating_inputs;

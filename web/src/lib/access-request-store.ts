@@ -1,4 +1,4 @@
-import { policyDb } from "./db";
+import { policyDb, withTransaction } from "./db";
 import { admission, DAILY_MAIL_CAP, type AccessRequestInput } from "./access-requests";
 import type { SendResult } from "./mailer";
 
@@ -18,30 +18,19 @@ const ADMISSION_LOCK = 7_260_027;
  * keep exactly the three allowed. The lock ends with the transaction, before any email goes out.
  */
 export async function admitAccessRequest(r: AccessRequestInput & { ip: string | null; userAgent: string | null }): Promise<{ refused: string } | { refused: null; id: number; email: boolean }> {
-  const client = await policyDb.connect();
-  try {
-    await client.query("BEGIN");
+  return withTransaction(policyDb, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock($1)", [ADMISSION_LOCK]);
     const { rows: [recent] } = await client.query<{ addresses: (string | null)[]; emails: number }>(
       `SELECT coalesce(array_agg(ip) FILTER (WHERE created_at > now() - interval '1 hour'), '{}') AS addresses,
               count(*) FILTER (WHERE email_error IS DISTINCT FROM $1)::int AS emails
          FROM access_requests WHERE created_at > now() - interval '1 day'`, [DAILY_MAIL_CAP]);
     const { refused, email } = admission(r.ip, { addressesLastHour: recent.addresses, emailsLastDay: recent.emails });
-    if (refused) {
-      await client.query("ROLLBACK");
-      return { refused };
-    }
+    if (refused) return { refused };   // nothing written: the COMMIT only frees the lock
     const { rows: [{ id }] } = await client.query<{ id: string }>(
       "INSERT INTO access_requests (name, email, company, ip, user_agent, email_error) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
       [r.name, r.email, r.company, r.ip, r.userAgent, email ? null : DAILY_MAIL_CAP]);
-    await client.query("COMMIT");
     return { refused: null, id: Number(id), email };
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => undefined);
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 export async function recordEmailResult(id: number, result: SendResult): Promise<void> {

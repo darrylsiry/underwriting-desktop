@@ -3,7 +3,7 @@ import { isUuid, paddedSeq, plural } from "./text.ts";
 import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { audit } from "./audit";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
 import { insuredWithoutFein } from "./insureds";
 import type { ExpiringPolicy } from "./renewal-compare";
 import { AlreadyPickedUp } from "./inbox-files";
@@ -107,32 +107,29 @@ export function filesForm(files: File[]): FormData {
 export async function storeSubmission(
   files: File[], extraction: Extraction, actor: string, inboxFolder: string | null, at: Date | null = null,
 ): Promise<{ id: string; reference: string }> {
-  const client = await customerDb.connect();
   let stored: { id: string; reference: string };
   try {
-    await client.query("BEGIN");
-    const { rows } = await client.query<{ id: string; reference: string }>(
-      `INSERT INTO submissions (reference, applicant_name, data, extraction, received_by, inbox_folder, received_at)
-       VALUES ('SUB-' || ${paddedSeq("submission_reference_seq", 4)}, $1, $2, $3, $4, $5, coalesce($6, now()))
-       RETURNING id, reference`,
-      [extraction.submission.applicant?.name ?? "", extraction.submission, extraction, actor, inboxFolder, at],
-    );
-    stored = rows[0];
-    for (const f of files) {
-      await client.query(
-        "INSERT INTO submission_documents (submission_id, filename, content_type, content) VALUES ($1, $2, $3, $4)",
-        [stored.id, f.name, f.type || "application/octet-stream", Buffer.from(await f.arrayBuffer())],
+    stored = await withTransaction(customerDb, async (client) => {
+      const { rows } = await client.query<{ id: string; reference: string }>(
+        `INSERT INTO submissions (reference, applicant_name, data, extraction, received_by, inbox_folder, received_at)
+         VALUES ('SUB-' || ${paddedSeq("submission_reference_seq", 4)}, $1, $2, $3, $4, $5, coalesce($6, now()))
+         RETURNING id, reference`,
+        [extraction.submission.applicant?.name ?? "", extraction.submission, extraction, actor, inboxFolder, at],
       );
-    }
-    await client.query("COMMIT");
+      const row = rows[0];
+      for (const f of files) {
+        await client.query(
+          "INSERT INTO submission_documents (submission_id, filename, content_type, content) VALUES ($1, $2, $3, $4)",
+          [row.id, f.name, f.type || "application/octet-stream", Buffer.from(await f.arrayBuffer())],
+        );
+      }
+      return row;
+    });
   } catch (err) {
-    await client.query("ROLLBACK");
     if ((err as { code?: string }).code === "23505" && inboxFolder) {
       throw new AlreadyPickedUp(inboxFolder);   // CR-229: the inbox route tells this apart from a failed save
     }
     throw err;
-  } finally {
-    client.release();
   }
 
   // The submission is safely in. The audit trail is in the other database, so a failure there is logged, not
@@ -156,21 +153,12 @@ export async function storeSubmission(
  * so concurrent saves and a save racing an accept can't overwrite each other.
  */
 async function withReviewLock<T>(id: string, fn: (client: PoolClient, sub: SubmissionRow) => Promise<T>): Promise<T> {
-  const client = await customerDb.connect();
-  try {
-    await client.query("BEGIN");
+  return withTransaction(customerDb, async (client) => {
     const sub = (await client.query<SubmissionRow>("SELECT * FROM submissions WHERE id = $1 FOR UPDATE", [id])).rows[0];
     if (!sub) throw new Error("Submission not found");
     if (sub.status !== "needs_review") throw new Error(wrongStatus(sub.reference, sub.status, "needs_review"));
-    const result = await fn(client, sub);
-    await client.query("COMMIT");
-    return result;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+    return fn(client, sub);
+  });
 }
 
 /** Fingerprint of the data a review form was rendered from (jsonb comes back in a stable order). */
@@ -184,6 +172,13 @@ export function dataFingerprint(data: SubmissionData): string {
  */
 export function asShownInForm(path: string, v: Value): Value {
   return typeof v === "string" && path !== "operations.description" ? v.replace(/\s*\n\s*/g, ", ") : v;
+}
+
+/** The intake fields a submitted form changes, against the values as the form showed them (CR-203): an untouched field isn't one. */
+export function correctedInForm(values: Record<string, string>, data: SubmissionData): Set<string> {
+  return new Set(FIELD_DEFS.filter((d) => d.path in values).filter((d) => {
+    try { return !sameValue(fromInput(d, values[d.path]), asShownInForm(d.path, getPath(data, d.path))); } catch { return false; }
+  }).map((d) => d.path));
 }
 
 /**
@@ -251,9 +246,7 @@ export async function confirmFields(id: string, paths: string[], actor: string):
   const known = new Set(FIELD_DEFS.map((d) => d.path));
   const wanted = [...new Set(paths)].filter((p) => known.has(p));
   if (!wanted.length) return 0;
-  const client = await customerDb.connect();
-  try {
-    await client.query("BEGIN");
+  return withTransaction(customerDb, async (client) => {
     const sub = (await client.query<SubmissionRow>("SELECT * FROM submissions WHERE id = $1 FOR UPDATE", [id])).rows[0];
     if (!sub) throw new Error("Submission not found");
     if (sub.status === "declined") throw new Error(wrongStatus(sub.reference, sub.status, "needs_review"));
@@ -273,14 +266,8 @@ export async function confirmFields(id: string, paths: string[], actor: string):
         after: { [p]: getPath(sub.data, p) }, correlationId,
       })));
     }
-    await client.query("COMMIT");
     return fresh.length;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 const sameInput = (key: keyof RatingInputs, a: unknown, b: unknown) =>
@@ -400,18 +387,10 @@ export async function acceptSubmission(id: string, actor: string, at: Date | nul
  * After the customer side has committed, and never a bound quote; a bind takes the file's insured anyway (CR-183).
  */
 async function quotesFollowFile(submissionId: string, moved: { reference: string; from: string; to: string; fein: string }, actor: string) {
-  const client = await policyDb.connect();
-  try {
-    await client.query("BEGIN");
+  await withTransaction(policyDb, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [submissionId]);   // the file's lock first, as everywhere (CR-220)
     await quotesToInsured(client, submissionId, moved.to, actor, `moved with ${moved.reference} to the insured with FEIN ${moved.fein}`);
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 /**

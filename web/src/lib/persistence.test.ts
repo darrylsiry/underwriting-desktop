@@ -49,7 +49,7 @@ const { bindQuote } = await import("./policies.ts");
 const { storePublished } = await import("./published-reports.ts");
 const { getQuote, issueQuote } = await import("./quotes.ts");
 const { startRenewal } = await import("./renewals.ts");
-const { acceptSubmission, asShownInForm, confirmFields, dataFingerprint, getSubmission, receiveSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
+const { acceptSubmission, asShownInForm, confirmFields, correctedInForm, dataFingerprint, getSubmission, receiveSubmission, saveReview, storeSubmission } = await import("./submissions.ts");
 const { AlreadyPickedUp } = await import("./inbox-files.ts");
 const { driftText, liveQuoteDrift, quoteFormSubjectivities } = await import("./quote-drift.ts");
 const { todayIso } = await import("./time.ts");
@@ -1431,6 +1431,14 @@ test("a line break in a single-line field shows on one line, and isn't a correct
   assert.equal((await getSubmission(sub.id))!.corrected_fields.includes("applicant.street"), false);
   assert.equal(await saveReview(sub.id, { "applicant.street": "456 Oak Ave" }, ACTOR, dataFingerprint(stored.data)), 1);
   assert.equal((await getSubmission(sub.id))!.data.applicant.street, "456 Oak Ave");
+});
+
+test("Looks right on an untouched field that holds a line break is kept, not taken for a correction (CR-203)", options, async () => {
+  const sub = await newSubmission({ accept: false });
+  await customerDb.query(`UPDATE submissions SET data = jsonb_set(data, '{applicant,street}', to_jsonb($2::text)) WHERE id = $1`, [sub.id, "123 Main St\nSuite 4"]);
+  const { data } = (await getSubmission(sub.id))!;
+  assert.deepEqual([...correctedInForm({ "applicant.street": "123 Main St, Suite 4", "applicant.name": String(data.applicant.name) }, data)], []);
+  assert.deepEqual([...correctedInForm({ "applicant.street": "456 Oak Ave" }, data)], ["applicant.street"]);
 });
 
 test("a loss row ingestion couldn't read refers, and the quote waits until it is cleared (CR-226)", options, async () => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inputText } from "./renewal-compare.ts";
-import { checkRateable, FieldError, inputChanges, inputUnit, INPUT_DEFS, parseInputs, parseSchedule, rateTermsOf, worksheetChips, worksheetFingerprint, type RatingInputs } from "./worksheet.ts";
+import { checkRateable, FieldError, formField, inputChanges, limitsValue, rateWarnings, inputUnit, INPUT_DEFS, parseInputs, parseSchedule, rateTermsOf, worksheetChips, worksheetFingerprint, type RatingInputs } from "./worksheet.ts";
 
 const form = {
   class_code: "98677", gross_receipts: "$2,300,000", states: "TX, OK", home_state: "tx",
@@ -144,4 +144,33 @@ test("an experience mod or schedule total beyond the rates' range is refused und
 test("a table the rate version doesn't carry isn't checked: the rating decides, as before (CR-242)", () => {
   const bare = rateTermsOf({ label: "x", classes: [], factors: [], parameters: [] });
   assert.doesNotThrow(() => checkRateable(parseInputs({ ...form, states: "CA", experience_mod: "0.10" }), [], bare));
+});
+
+test("the workbench's one limits select carries both limits, and a refusal of either shows under it (CR-242)", () => {
+  const base = parseInputs(form);
+  const pair = { ...form, limits: limitsValue(2_000_000, 4_000_000), occurrence_limit: "", aggregate_limit: "" };
+  const picked = parseInputs(pair);
+  assert.deepEqual([picked.occurrence_limit, picked.aggregate_limit], [2_000_000, 4_000_000]);
+  assert.deepEqual({ ...picked, occurrence_limit: base.occurrence_limit, aggregate_limit: base.aggregate_limit }, base, "nothing else moves");
+  assert.equal(formField("aggregate_limit", pair), "limits");
+  assert.equal(formField("occurrence_limit", pair), "limits");
+  assert.equal(formField("aggregate_limit", form), "aggregate_limit", "the two inputs, when the rates couldn't be read");
+  assert.equal(formField("states", pair), "states");
+});
+
+test("intake warns, by field, of a state or limit pair the active rates can't rate (CR-242)", () => {
+  const data = (applicant: object, operations: object, policy: object) =>
+    ({ applicant, producer: {}, policy, operations, prior: {}, loss_history: [] }) as unknown as Parameters<typeof rateWarnings>[0];
+  assert.deepEqual(rateWarnings(data({ state: "TX" }, { states: ["TX", "OK"] }, { occurrence_limit: 1_000_000, aggregate_limit: 2_000_000 }), RATES), {});
+  assert.deepEqual(rateWarnings(data({ state: "OK" }, { states: ["TX", "CA", "NV"] }, { occurrence_limit: 1_000_000, aggregate_limit: 1_000_000 }), RATES), {
+    "operations.states": "Rates 2026.1 don't cover CA or NV",
+    "applicant.state": "Rates 2026.1 have no surplus lines tax rate for OK",
+    "policy.aggregate_limit": "With $1,000,000 each occurrence, rates 2026.1 carry $2,000,000 or $3,000,000",
+  });
+  assert.deepEqual(rateWarnings(data({}, {}, { occurrence_limit: 2_000_000, aggregate_limit: 4_000_000 }), RATES), {
+    "policy.occurrence_limit": "Rates 2026.1 carry $500,000 or $1,000,000 each occurrence",
+  });
+  assert.deepEqual(rateWarnings(data({}, {}, { occurrence_limit: 2_000_000 }), RATES), {}, "half a pair isn't a pair yet: Required for rating says so");
+  assert.deepEqual(rateWarnings(data({ state: "OK" }, { states: ["CA"] }, {}), rateTermsOf({ label: "x", classes: [], factors: [], parameters: [] })), {},
+    "a table the version doesn't carry isn't checked");
 });

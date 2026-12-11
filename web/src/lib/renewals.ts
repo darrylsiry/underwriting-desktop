@@ -2,15 +2,14 @@ import type { Closure } from "./file-closure";
 import { money } from "./format";
 import { isUuid, paddedSeq } from "./text.ts";
 import { whenDate } from "./time.ts";
-import type { PoolClient } from "pg";
 import { audit, type AuditEvent } from "./audit";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
 import { insuredWithoutFein } from "./insureds";
 import { formsFor, quoteLimits, type ProducerFields } from "./quote-terms";
 import { rateOn, rateVersionId } from "./rating-api";
 import { claimsOnFile } from "./book-metrics.ts";
 import type { ExpiringPolicy } from "./renewal-compare";
-import { renewalSubmissionData } from "./renewal-data.ts";
+import { renewalEntity, renewalSubmissionData, renewalTable, type RenewalSource } from "./renewal-data.ts";
 import type { Extraction, SubmissionData } from "./submission";
 import type { SubmissionRow } from "./submissions";
 import type { RatingInputs, ScheduleItem } from "./worksheet";
@@ -100,29 +99,21 @@ const EMPTY_EXTRACTION = (data: SubmissionData): Extraction => ({
  * The renewal a policy points at, or null when that submission doesn't exist: a claim stranded by a failed
  * start from before CR-084, which 404ed for good. It's released here, on the record (CR-140), so the renewal can start again.
  */
-async function liveRenewal(source: "book" | "desktop", policyId: string, policyNumber: string, submissionId: string | null, actor: string): Promise<string | null> {
+async function liveRenewal(source: RenewalSource, policyId: string, policyNumber: string, submissionId: string | null, actor: string): Promise<string | null> {
   if (!submissionId) return null;
   if ((await customerDb.query("SELECT 1 FROM submissions WHERE id = $1", [submissionId])).rowCount) return submissionId;
-  const client = await policyDb.connect();
-  try {
-    await client.query("BEGIN");
+  await withTransaction(policyDb, async (client) => {
     const released = await client.query<{ renewal_status: string }>(
-      `UPDATE ${source === "book" ? "book_policies" : "policies"} SET renewal_status = 'not_started', renewal_submission_id = NULL WHERE id = $1 AND renewal_submission_id = $2 RETURNING renewal_status`,
+      `UPDATE ${renewalTable(source)} SET renewal_status = 'not_started', renewal_submission_id = NULL WHERE id = $1 AND renewal_submission_id = $2 RETURNING renewal_status`,
       [policyId, submissionId]);
     if (released.rowCount) {
       await audit([{
-        actor, action: "renewal.released", entityType: source === "book" ? "book_policy" : "policy", entityId: policyId,
+        actor, action: "renewal.released", entityType: renewalEntity(source), entityId: policyId,
         summary: `${policyNumber}: renewal claim released, its submission ${submissionId} doesn't exist`,
         before: { renewal_status: "in_progress", renewal_submission_id: submissionId }, after: { renewal_status: "not_started", renewal_submission_id: null },
       }], client);
     }
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
   return null;
 }
 
@@ -131,13 +122,13 @@ async function liveRenewal(source: "book" | "desktop", policyId: string, policyN
  * marks the policy in progress, and returns the submission id. Idempotent: a second click returns
  * the renewal that already exists.
  */
-export async function startRenewal(source: "book" | "desktop", policyId: string, actor: string): Promise<{ submissionId: string; created: boolean }> {
+export async function startRenewal(source: RenewalSource, policyId: string, actor: string): Promise<{ submissionId: string; created: boolean }> {
   let exp: ExpiringPolicy;
   let original: SubmissionData | null = null;
   let homeState: string;
   let insuredId: string | null = null;
   let existing: string | null;
-  const table = source === "book" ? "book_policies" : "policies";
+  const table = renewalTable(source);
 
   if (source === "book") {
     const p = await getBookPolicy(policyId);
@@ -171,74 +162,67 @@ export async function startRenewal(source: "book" | "desktop", policyId: string,
   const data = renewalSubmissionData(exp!, original, homeState!);
   // Two databases, so two transactions. The claim comes last and commits last, so a policy can only ever
   // point at a submission that exists: any failure on the way leaves it unclaimed and a retry works (CR-084).
-  let customer: PoolClient | undefined;
-  let policy: PoolClient | undefined;
   let submissionCommitted = false;
   try {
-    // The policy side is locked first and the customer side second, as every change to a file takes them (CR-220).
-    policy = await policyDb.connect();
-    await policy.query("BEGIN");
-    // Read under the lock, so the audit says what it really was: the seeded book holds some already in progress (CR-167).
-    const was = (await policy.query<{ renewal_status: RenewalStatus; renewal_submission_id: string | null }>(
-      `SELECT renewal_status, renewal_submission_id FROM ${table} WHERE id = $1 FOR UPDATE`, [policyId])).rows[0];
-    // CR-216: checked again under the lock. A non-renewal made while the expiring premium was being rated stands.
-    if (was?.renewal_status === "non_renewed") throw new Error(`${exp!.policy_number} is marked non-renewed; reverse that to renew it`);
-    // A second click waits on the lock above, then finds the renewal the first one started.
-    if (was?.renewal_submission_id) {
-      await policy.query("ROLLBACK");
-      return { submissionId: was.renewal_submission_id, created: false };
-    }
-    const statusWas = was?.renewal_status;
+    // The policy side is locked first and the customer side second, as every change to a file takes them (CR-220);
+    // the customer side commits first, inside, and the claim with the policy side's COMMIT after it.
+    return await withTransaction(policyDb, async (policy) => {
+      // Read under the lock, so the audit says what it really was: the seeded book holds some already in progress (CR-167).
+      const was = (await policy.query<{ renewal_status: RenewalStatus; renewal_submission_id: string | null }>(
+        `SELECT renewal_status, renewal_submission_id FROM ${table} WHERE id = $1 FOR UPDATE`, [policyId])).rows[0];
+      // CR-216: checked again under the lock. A non-renewal made while the expiring premium was being rated stands.
+      if (was?.renewal_status === "non_renewed") throw new Error(`${exp!.policy_number} is marked non-renewed; reverse that to renew it`);
+      // A second click waits on the lock above, then finds the renewal the first one started.
+      if (was?.renewal_submission_id) return { submissionId: was.renewal_submission_id, created: false };   // nothing written
+      const statusWas = was?.renewal_status;
 
-    customer = await customerDb.connect();
-    await customer.query("BEGIN");
-    let insuredCreated = false;
-    if (!insuredId) {
-      const r = await insuredWithoutFein(exp!.insured_name, homeState!, customer);
-      insuredId = r.id;
-      insuredCreated = r.created;
-    }
-    const reference = (await customer.query<{ reference: string }>(
-      `INSERT INTO submissions (id, reference, kind, renewal_of, status, applicant_name, data, extraction, received_by, insured_id, reviewed_by, reviewed_at)
-       VALUES ($1, 'SUB-' || ${paddedSeq("submission_reference_seq", 4)}, 'renewal', $2, 'accepted', $3, $4, $5, $6, $7, $6, now())
-       RETURNING reference`,
-      [submissionId, exp!, exp!.insured_name, data, EMPTY_EXTRACTION(data), actor, insuredId],
-    )).rows[0].reference;
-    await customer.query(
-      "INSERT INTO worksheets (submission_id, rating_inputs, schedule, updated_by) VALUES ($1, $2, $3, $4)",
-      [submissionId, exp!.rating_inputs, JSON.stringify(exp!.schedule), actor]);
+      await withTransaction(customerDb, async (customer) => {
+        let insuredCreated = false;
+        if (!insuredId) {
+          const r = await insuredWithoutFein(exp!.insured_name, homeState!, customer);
+          insuredId = r.id;
+          insuredCreated = r.created;
+        }
+        const reference = (await customer.query<{ reference: string }>(
+          `INSERT INTO submissions (id, reference, kind, renewal_of, status, applicant_name, data, extraction, received_by, insured_id, reviewed_by, reviewed_at)
+           VALUES ($1, 'SUB-' || ${paddedSeq("submission_reference_seq", 4)}, 'renewal', $2, 'accepted', $3, $4, $5, $6, $7, $6, now())
+           RETURNING reference`,
+          [submissionId, exp!, exp!.insured_name, data, EMPTY_EXTRACTION(data), actor, insuredId],
+        )).rows[0].reference;
+        await customer.query(
+          "INSERT INTO worksheets (submission_id, rating_inputs, schedule, updated_by) VALUES ($1, $2, $3, $4)",
+          [submissionId, exp!.rating_inputs, JSON.stringify(exp!.schedule), actor]);
 
-    // Conditional too, so a policy is claimed by one renewal at most, and never once non-renewed (CR-216).
-    const claimed = await policy.query(
-      `UPDATE ${table} SET renewal_status = 'in_progress', renewal_submission_id = $2 WHERE id = $1 AND renewal_submission_id IS NULL AND renewal_status <> 'non_renewed'`,
-      [policyId, submissionId]);
-    if (!claimed.rowCount) throw new Error(`${exp!.policy_number} changed while its renewal was being started. Reload and try again.`);
+        // Conditional too, so a policy is claimed by one renewal at most, and never once non-renewed (CR-216).
+        const claimed = await policy.query(
+          `UPDATE ${table} SET renewal_status = 'in_progress', renewal_submission_id = $2 WHERE id = $1 AND renewal_submission_id IS NULL AND renewal_status <> 'non_renewed'`,
+          [policyId, submissionId]);
+        if (!claimed.rowCount) throw new Error(`${exp!.policy_number} changed while its renewal was being started. Reload and try again.`);
 
-    const correlationId = crypto.randomUUID();
-    const premium = money(exp!.premium);
-    const events: AuditEvent[] = [
-      ...(insuredCreated ? [{
-        actor, action: "insured.created", entityType: "insured" as const, entityId: insuredId,
-        summary: `Insured ${exp!.insured_name} created from renewal of ${exp!.policy_number}`, correlationId,
-      }] : []),
-      {
-        actor, action: "renewal.started", entityType: "submission", entityId: submissionId,
-        summary: `${reference}: renewal of ${exp!.policy_number} started (expiring ${premium} on rates ${exp!.rate_version}, expires ${whenDate(exp!.expiration_date)})`,
-        after: { policy_number: exp!.policy_number, source, expiring_premium: exp!.premium, rate_version: exp!.rate_version }, correlationId,
-      },
-      {
-        actor, action: "renewal.started", entityType: source === "book" ? "book_policy" : "policy", entityId: policyId,
-        summary: `${exp!.policy_number}: renewal started as ${reference}`, before: { renewal_status: statusWas },
-        after: { renewal_status: "in_progress", renewal_submission_id: submissionId }, correlationId,
-      },
-    ];
-    await audit(events, policy);   // with the claim, so a started renewal can't be missing its trail (CR-034)
-    await customer.query("COMMIT");
-    submissionCommitted = true;
-    await policy.query("COMMIT");
+        const correlationId = crypto.randomUUID();
+        const premium = money(exp!.premium);
+        const events: AuditEvent[] = [
+          ...(insuredCreated ? [{
+            actor, action: "insured.created", entityType: "insured" as const, entityId: insuredId,
+            summary: `Insured ${exp!.insured_name} created from renewal of ${exp!.policy_number}`, correlationId,
+          }] : []),
+          {
+            actor, action: "renewal.started", entityType: "submission", entityId: submissionId,
+            summary: `${reference}: renewal of ${exp!.policy_number} started (expiring ${premium} on rates ${exp!.rate_version}, expires ${whenDate(exp!.expiration_date)})`,
+            after: { policy_number: exp!.policy_number, source, expiring_premium: exp!.premium, rate_version: exp!.rate_version }, correlationId,
+          },
+          {
+            actor, action: "renewal.started", entityType: renewalEntity(source), entityId: policyId,
+            summary: `${exp!.policy_number}: renewal started as ${reference}`, before: { renewal_status: statusWas },
+            after: { renewal_status: "in_progress", renewal_submission_id: submissionId }, correlationId,
+          },
+        ];
+        await audit(events, policy);   // with the claim, so a started renewal can't be missing its trail (CR-034)
+      });
+      submissionCommitted = true;
+      return { submissionId, created: true };
+    });
   } catch (err) {
-    await customer?.query("ROLLBACK").catch(() => {});
-    await policy?.query("ROLLBACK").catch(() => {});
     if (submissionCommitted) {
       // The claim didn't commit, so nothing points at this submission: don't leave it in the inbox. If it stays, say which (CR-157).
       const notRemoved = (e: unknown) => console.error("[renewal] orphan submission not removed", submissionId, policyId, e);
@@ -246,11 +230,7 @@ export async function startRenewal(source: "book" | "desktop", policyId: string,
       await customerDb.query("DELETE FROM submissions WHERE id = $1", [submissionId]).catch(notRemoved);
     }
     throw err;
-  } finally {
-    customer?.release();
-    policy?.release();
   }
-  return { submissionId, created: true };
 }
 
 /** For a policy page: the renewal submission started from this policy, with its quotes and the policy it became. */

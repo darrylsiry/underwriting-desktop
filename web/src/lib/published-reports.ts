@@ -1,7 +1,7 @@
 // The review agents' reports as last published to this deployment (step 30), in the policy database.
 // agent-activity.ts reads them; POST /api/reports/publish replaces them.
 
-import { policyDb } from "./db.ts";
+import { policyDb, withTransaction } from "./db.ts";
 import { LEDGER_FILE, ledgerTime, type PublishedFile } from "./report-publish.ts";
 
 const PUBLISH_LOCK = 8_230_030;
@@ -13,9 +13,7 @@ export type PublishedSet = { files: Map<string, { text: string; mtime: Date }>; 
  * forgotten copy elsewhere can't take the page backwards.
  */
 export async function storePublished(files: PublishedFile[]): Promise<"stored" | "unchanged" | "stale"> {
-  const client = await policyDb.connect();
-  try {
-    await client.query("BEGIN");
+  return withTransaction(policyDb, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock($1)", [PUBLISH_LOCK]);
     const { rows } = await client.query<{ name: string; body: string }>("SELECT name, body FROM published_reports");
     const stored = new Map(rows.map((r) => [r.name, r.body]));
@@ -30,14 +28,8 @@ export async function storePublished(files: PublishedFile[]): Promise<"stored" |
         [files.map((f) => f.name), files.map((f) => f.text), files.map((f) => f.written_at)],
       );
     }
-    await client.query("COMMIT");
     return outcome;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }
 
 /** The stored set, or null when nothing has been published. */

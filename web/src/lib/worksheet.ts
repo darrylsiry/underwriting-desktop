@@ -102,7 +102,17 @@ export function inputsFromSubmission(data: SubmissionData): RatingInputs {
 /** A factor with at most two decimals: 1, 0.95, .9, 1.10. */
 const MOD_PATTERN = /^\d*\.?\d{0,2}$/;
 
-export function parseInputs(form: Record<string, string>): RatingInputs {
+/** CR-242: the workbench offers the active rates' limit pairs as one select, valued "occurrence/aggregate". */
+export const LIMITS_FIELD = "limits";
+export const limitsValue = (occurrence: number, aggregate: number) => `${occurrence}/${aggregate}`;
+
+/** The control a refusal belongs under: either limit, on a form that chose them as a pair, is the pair's select. */
+export const formField = (field: string, form: Record<string, string>) =>
+  form[LIMITS_FIELD] && (field === "occurrence_limit" || field === "aggregate_limit") ? LIMITS_FIELD : field;
+
+export function parseInputs(submitted: Record<string, string>): RatingInputs {
+  const pair = submitted[LIMITS_FIELD]?.match(/^(\d+)\/(\d+)$/);
+  const form = pair ? { ...submitted, occurrence_limit: pair[1], aggregate_limit: pair[2] } : submitted;
   const out = {} as Record<string, unknown>;
   for (const def of INPUT_DEFS) {
     const raw = (form[def.key] ?? "").trim();
@@ -242,6 +252,28 @@ export function checkRateable(inputs: RatingInputs, schedule: ScheduleItem[], te
         `schedule.${last.category}.pct`);
     }
   }
+}
+
+/**
+ * CR-242: what on an intake the active rates can't rate, by the intake field it was read from, so the underwriter
+ * hears it before accepting rather than at Save & rate. A warning, not a doubt "Looks right" settles: the broker may
+ * be asked for other limits, or the state declined. Half a limit pair isn't checked; "Required for rating" covers it.
+ */
+export function rateWarnings(data: SubmissionData, terms: RateTerms): Record<string, string> {
+  const out: Record<string, string> = {};
+  const on = `rates ${terms.version}`;
+  const listedStates = Array.isArray(data.operations?.states) ? (data.operations.states as unknown[]).map((v) => String(v).toUpperCase()) : [];
+  const states = listedStates.filter((st) => !terms.states.includes(st));
+  if (terms.states.length && states.length) out["operations.states"] = `Rates ${terms.version} don't cover ${listed(states, "or")}`;
+  const home = String(data.applicant?.state ?? "").toUpperCase();
+  if (terms.taxStates.length && home && !terms.taxStates.includes(home)) out["applicant.state"] = `Rates ${terms.version} have no surplus lines tax rate for ${home}`;
+  const [o, a] = [data.policy?.occurrence_limit, data.policy?.aggregate_limit];
+  if (terms.limits.length && typeof o === "number" && typeof a === "number" && !terms.limits.some(([x, y]) => x === o && y === a)) {
+    const aggregates = terms.limits.filter(([x]) => x === o).map(([, y]) => dollars(y));
+    if (aggregates.length) out["policy.aggregate_limit"] = `With ${dollars(o)} each occurrence, ${on} carry ${listed(aggregates, "or")}`;
+    else out["policy.occurrence_limit"] = `Rates ${terms.version} carry ${listed([...new Set(terms.limits.map(([x]) => dollars(x)))], "or")} each occurrence`;
+  }
+  return out;
 }
 
 /** Schedule in a fixed key order, for comparing a stored (jsonb, keys reordered) schedule with a parsed one. */

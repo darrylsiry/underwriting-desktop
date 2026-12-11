@@ -1,6 +1,6 @@
 import { isUuid, paddedSeq } from "./text.ts";
 import { audit } from "./audit";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
 import { wrongStatus } from "./submission";
 import { renderQuotePdf } from "./quote-pdf";
 import { changeSummary, compareRenewal, type Comparison } from "./renewal-compare";
@@ -158,10 +158,7 @@ export async function issueQuote(sub: SubmissionRow, form: QuoteForm, actor: str
     });
   }
 
-  const client = await policyDb.connect();
-  let quote: QuoteRow;
-  try {
-    await client.query("BEGIN");
+  return withTransaction(policyDb, async (client) => {
     // What the rating and PDF above were built on was read without a lock, so check it still holds. The row locks
     // keep a bind out (CR-050). A file's first quote has no row to lock, hence the per-submission lock too (CR-019).
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [sub.id]);
@@ -183,7 +180,7 @@ export async function issueQuote(sub: SubmissionRow, form: QuoteForm, actor: str
     if (insuredId) await quotesToInsured(client, sub.id, insuredId, actor, `moved to ${sub.reference}'s insured with ${quoteNumber} v${version}`, at ?? undefined);
     const superseded = (await client.query<{ id: string; version: number }>(
       "UPDATE quotes SET status = 'superseded' WHERE submission_id = $1 AND status = 'issued' RETURNING id, version", [sub.id])).rows;
-    quote = (await client.query<QuoteRow>(
+    const quote = (await client.query<QuoteRow>(
       `INSERT INTO quotes (quote_number, version, status, submission_id, submission_ref, insured_id, insured_name,
          effective_date, expiration_date, valid_until, rating_id, rate_version, rating_inputs, schedule, rating,
          premium, policy_fee, surplus_lines_tax, total, subjectivities, terms, pdf, issued_by, issued_at, memo_pdf, renewal_summary)
@@ -212,14 +209,8 @@ export async function issueQuote(sub: SubmissionRow, form: QuoteForm, actor: str
         summary: `${sub.reference}: quote ${quoteNumber} v${version} issued, ${money(rating.total)} total`, correlationId, occurredAt: at ?? undefined,
       },
     ], client);
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-  return quote;
+    return quote;
+  });
 }
 
 export type QuoteDetail = QuoteRow & {

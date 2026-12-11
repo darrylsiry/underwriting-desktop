@@ -23,7 +23,8 @@ import { StageChip } from "@/components/stage-chip";
 import { submissionStagesById } from "@/lib/dashboard";
 import { DECLINE_REASONS, closureText, declineConfirmText } from "@/lib/file-closure";
 import { policiesForSubmission } from "@/lib/policies";
-import { rateableClasses } from "@/lib/worksheets";
+import { activeRateTerms, rateableClasses } from "@/lib/worksheets";
+import { rateWarnings } from "@/lib/worksheet";
 import { ActionCheckbox, ActionDirtyHint, ActionError, ActionForm, ActionFormProvider, ActionInput, ActionSelect, ActionSubmit, ActionTextarea, FieldMessage } from "./action-form";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +43,9 @@ export default async function ReviewPage({ params, searchParams }: Props) {
   const sub = await getSubmission(id);
   if (!sub) notFound();
   const [documents, history, policies, stages, classes, quotes] = await Promise.all([listDocuments(id), auditTrail("submission", id), policiesForSubmission(id), submissionStagesById([id]), rateableClasses(), quotesForSubmission(id)]);
+  // CR-242: a state or limit pair the active rates can't rate, said while intake can still ask the broker. None when the rates can't be read.
+  const terms = sub.status === "needs_review" ? await activeRateTerms() : null;
+  const unrateable = terms ? rateWarnings(sub.data, terms) : {};
   const stage = stages.get(id);
   const bound = policies.length > 0;
   const declined = sub.status === "declined";
@@ -122,7 +126,7 @@ export default async function ReviewPage({ params, searchParams }: Props) {
                     <FieldRow key={def.path} def={def} value={getPath(sub.data, def.path)} className={def.path === "operations.class_code" ? classes.get(String(getPath(sub.data, def.path))) : undefined}
                       original={getPath(ex.submission, def.path)} meta={ex.fields[def.path]}
                       corrected={sub.corrected_fields.includes(def.path)} confirmed={confirmed[def.path]} conflicted={conflicts.has(def.path)}
-                      editable={editable} docType={docTypes.get(ex.fields[def.path]?.source_document ?? "")?.doc_type} />
+                      editable={editable} docType={docTypes.get(ex.fields[def.path]?.source_document ?? "")?.doc_type} rateWarning={unrateable[def.path]} />
                   ))}
                 </div>
               </section>
@@ -316,6 +320,7 @@ type FieldRowProps = {
   def: FieldDef; value: Value; original: Value; meta?: FieldMeta;
   corrected: boolean; confirmed?: { by: string; at: string }; conflicted: boolean; editable: boolean; docType?: string;
   className?: string;   // the class code's name, under its value (UX-077)
+  rateWarning?: string;   // CR-242: the active rates can't rate this value
 };
 
 // UX-001 (1): browser-side constraints so a typo is caught before the round trip; the server still validates.
@@ -334,7 +339,7 @@ function constraints(type: FieldDef["type"]): React.InputHTMLAttributes<HTMLInpu
   }
 }
 
-function FieldRow({ def, value, original, meta, corrected, confirmed, conflicted, editable, docType, className }: FieldRowProps) {
+function FieldRow({ def, value, original, meta, corrected, confirmed, conflicted, editable, docType, className, rateWarning }: FieldRowProps) {
   const doubt = openAttention(def.path, value, meta, conflicted, corrected);
   // UX-088: a confirmed value settles its doubt like a correction; a missing rating field still needs filling.
   const reason = confirmed && doubt !== "Required for rating" ? null : doubt;
@@ -358,6 +363,7 @@ function FieldRow({ def, value, original, meta, corrected, confirmed, conflicted
         )}
         {editable && <FieldMessage name={def.path} />}
         {className && <p className="mt-0.5 text-[11px] text-slate-600">{className}</p>}
+        {rateWarning && <p className="mt-0.5 text-[11px] font-medium text-amber-700">{rateWarning}</p>}
         {/* UX-011 / UX-028: a form-field read is provenance (one small line); a Claude read is evidence
             (the quote, readable without a mouse, with one expander when it is long). */}
         {meta?.snippet && !corrected && (meta.method === "form_field" ? (

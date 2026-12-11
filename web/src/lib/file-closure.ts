@@ -5,7 +5,8 @@
 
 import type { PoolClient } from "pg";
 import { audit } from "./audit";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
+import { renewalEntity, renewalTable } from "./renewal-data.ts";
 import { DECLINE_CLOSE_PREFIX } from "./stage.ts";
 import { statusText } from "./text.ts";
 import { whenDate } from "./time";
@@ -31,23 +32,6 @@ export function closureOf(input: { reason?: string; note?: string }, reasons: st
 /** `Declined by underwriter1 on Nov 2, 2026: Outside appetite (note).` */
 export const closureText = (verb: string, c: Closure) => `${verb} by ${c.by} on ${whenDate(c.at)}: ${c.reason}${c.note ? ` (${c.note})` : ""}`;
 
-async function transaction<T>(pool: { connect: () => Promise<PoolClient> }, fn: (client: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const result = await fn(client);
-    await client.query("COMMIT");
-    return result;
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    // lock_not_available: holdFile and boundedWait gave up waiting on someone else's change to this file (CR-220).
-    if ((err as { code?: string }).code === "55P03") throw new Error("Someone else is changing this file right now. Try again in a moment.");
-    throw err;
-  } finally {
-    client.release();
-  }
-}
-
 /** A wait for another change's lock gives up after this long instead of hanging the request (CR-220). */
 const boundedWait = (client: PoolClient) => client.query("SET LOCAL lock_timeout = '10s'");
 
@@ -66,8 +50,6 @@ async function holdFile(client: PoolClient, submissionId: string) {
 const boundAs = async (submissionId: string, db: { query: PoolClient["query"] } = policyDb) =>
   (await db.query<{ policy_number: string }>("SELECT policy_number FROM policies WHERE submission_id = $1 LIMIT 1", [submissionId])).rows[0]?.policy_number;
 
-const renewalTable = (source: "book" | "desktop") => (source === "book" ? "book_policies" : "policies");
-const renewalEntity = (source: "book" | "desktop") => (source === "book" ? "book_policy" as const : "policy" as const);
 
 /** What else a decline ends (UX-095): the live quote, and for a renewal the expiring policy. The confirmation and the result both say it. */
 export function declineEffects(sub: Pick<SubmissionRow, "kind" | "renewal_of">, latest: { quote_number: string; version: number; status: string } | undefined): string[] {
@@ -90,13 +72,13 @@ export const declineConfirmText = (sub: Pick<SubmissionRow, "reference" | "kind"
  */
 export async function declineSubmission(sub: SubmissionRow, input: { reason?: string; note?: string }, actor: string): Promise<string[]> {
   const closure = closureOf(input, DECLINE_REASONS, actor);
-  return transaction(policyDb, async (policyClient) => {
+  return withTransaction(policyDb, async (policyClient) => {
     // Checked under the file's locks, so a bind in flight is either seen here or finds its quote closed (CR-182).
     await holdFile(policyClient, sub.id);
     const policy = await boundAs(sub.id, policyClient);
     if (policy) throw new Error(`${sub.reference} is bound as ${policy}, so it can't be declined`);
     // The customer side commits first and the policy side straight after, as in reopenIntake (CR-220).
-    return transaction(customerDb, async (customer) => {
+    return withTransaction(customerDb, async (customer) => {
       await boundedWait(customer);
       const was = (await customer.query<{ status: SubmissionRow["status"] }>("SELECT status FROM submissions WHERE id = $1 FOR UPDATE", [sub.id])).rows[0]?.status;
       if (was === "declined") throw new Error(`${sub.reference} is already declined`);
@@ -125,9 +107,9 @@ export async function declineSubmission(sub: SubmissionRow, input: { reason?: st
 /** Undo a decline: the file goes back where it was. A quote it closed stays closed, so a new version says what is on offer now. */
 export async function reopenDeclined(sub: SubmissionRow, actor: string): Promise<SubmissionRow["status"]> {
   // The same order as every other change to a file: the policy side, then the customer row (CR-220).
-  return transaction(policyDb, async (policyClient) => {
+  return withTransaction(policyDb, async (policyClient) => {
     await holdFile(policyClient, sub.id);
-    return transaction(customerDb, async (customer) => {
+    return withTransaction(customerDb, async (customer) => {
       await boundedWait(customer);
       const row = (await customer.query<{ status: SubmissionRow["status"]; decline: Decline | null }>("SELECT status, decline FROM submissions WHERE id = $1 FOR UPDATE", [sub.id])).rows[0];
       if (row?.status !== "declined" || !row.decline) throw new Error(`${sub.reference} isn't declined`);
@@ -151,11 +133,11 @@ export async function reopenDeclined(sub: SubmissionRow, actor: string): Promise
 export async function reopenIntake(sub: SubmissionRow, actor: string): Promise<void> {
   // The file's locks are held until it reads "in review", so a bind either lands first and is refused here,
   // or waits for them and then finds the file in review (CR-182); a quote being issued does the same (CR-221).
-  await transaction(policyDb, async (policyClient) => {
+  await withTransaction(policyDb, async (policyClient) => {
     await holdFile(policyClient, sub.id);
     const policy = await boundAs(sub.id, policyClient);
     if (policy) throw new Error(`${sub.reference} is bound as ${policy}; changes now need a policy endorsement`);
-    await transaction(customerDb, async (customer) => {
+    await withTransaction(customerDb, async (customer) => {
       await boundedWait(customer);
       // Nobody has accepted it while it is back in review (CR-183).
       const done = await customer.query(
@@ -171,7 +153,7 @@ export async function reopenIntake(sub: SubmissionRow, actor: string): Promise<v
 /** Close the live quote as not taken: it leaves Quotes out and the desk, and counts as lost in the hit ratio. */
 export async function closeQuote(quoteId: string, input: { reason?: string; note?: string }, actor: string): Promise<{ submissionId: string }> {
   const closure = closureOf(input, NOT_TAKEN_REASONS, actor);
-  return transaction(policyDb, async (client) => {
+  return withTransaction(policyDb, async (client) => {
     const q = (await client.query<{ status: string; quote_number: string; version: number; submission_id: string }>(
       "SELECT status, quote_number, version, submission_id FROM quotes WHERE id = $1 FOR UPDATE", [quoteId])).rows[0];
     if (!q) throw new Error("Quote not found");
@@ -190,7 +172,7 @@ const lockRenewal = async (client: PoolClient, source: "book" | "desktop", id: s
 /** Mark a policy non-renewed. A renewal already started is ended by declining its submission, which says the same thing. */
 export async function nonRenewPolicy(source: "book" | "desktop", id: string, input: { reason?: string; note?: string }, actor: string): Promise<void> {
   const closure = closureOf(input, NON_RENEWAL_REASONS, actor);
-  await transaction(policyDb, async (client) => {
+  await withTransaction(policyDb, async (client) => {
     const p = await lockRenewal(client, source, id);
     if (!p) throw new Error("Policy not found");
     if (p.renewal_submission_id) throw new Error(`${p.policy_number} has a renewal started; decline that submission to end it`);
@@ -202,7 +184,7 @@ export async function nonRenewPolicy(source: "book" | "desktop", id: string, inp
 }
 
 export async function reverseNonRenewal(source: "book" | "desktop", id: string, actor: string): Promise<void> {
-  await transaction(policyDb, async (client) => {
+  await withTransaction(policyDb, async (client) => {
     const p = await lockRenewal(client, source, id);
     if (!p) throw new Error("Policy not found");
     if (p.renewal_status !== "non_renewed") throw new Error(`${p.policy_number} isn't non-renewed`);
@@ -215,7 +197,7 @@ export async function reverseNonRenewal(source: "book" | "desktop", id: string, 
 
 /** Record that a subjectivity came in (UX-051). The binder stays as issued; this is where receipts live. */
 export async function markSubjectivityReceived(policyId: string, index: number, actor: string): Promise<void> {
-  await transaction(policyDb, async (client) => {
+  await withTransaction(policyDb, async (client) => {
     const p = (await client.query<{ policy_number: string; subjectivities: { text: string; status: string; due_date: string | null }[] }>(
       "SELECT policy_number, subjectivities FROM policies WHERE id = $1 FOR UPDATE", [policyId])).rows[0];
     if (!p) throw new Error("Policy not found");
@@ -231,7 +213,7 @@ export async function markSubjectivityReceived(policyId: string, index: number, 
 
 /** Undo a receipt marked by mistake (UX-084): the item is open again with the due date it had, and its chase task returns. */
 export async function reopenSubjectivity(policyId: string, index: number, actor: string): Promise<void> {
-  await transaction(policyDb, async (client) => {
+  await withTransaction(policyDb, async (client) => {
     const p = (await client.query<{ policy_number: string; subjectivities: { text: string; status: string; due_date: string | null; received_at?: string; received_by?: string }[] }>(
       "SELECT policy_number, subjectivities FROM policies WHERE id = $1 FOR UPDATE", [policyId])).rows[0];
     if (!p) throw new Error("Policy not found");

@@ -3,7 +3,7 @@ import { paddedSeq, plural } from "./text.ts";
 import type { PoolClient } from "pg";
 import { audit } from "./audit";
 import { toCsv } from "./csv";
-import { policyDb, type Queryable } from "./db";
+import { policyDb, withTransaction, type Queryable } from "./db";
 import {
   GL_TIME_ZONE, TRANSACTION_LABEL, accountingPeriod, bindJournal, glDate, isBalanced,
   type ExportFormat, type JournalLine, type PolicyAmounts, type TransactionType,
@@ -219,15 +219,12 @@ export async function pushLedger(f: LedgerFilter, format: ExportFormat, actor: s
   // One transaction (SEC-026): the lines are read and locked, stamped, and audited together, so a
   // failure after the stamp can't leave pushed lines with no audit row, and two pushes of the same
   // filter at once can't both claim the same lines (the second waits, then sees them stamped).
-  const client = await policyDb.connect();
-  let rows: Posting[], batch: string, fresh: number;
-  try {
-    await client.query("BEGIN");
-    rows = await listPostings(f, client, true);
+  return withTransaction(policyDb, async (client) => {
+    const rows = await listPostings(f, client, true);
     if (!rows.length) throw new NothingToPushError();
-    batch = (await client.query<{ b: string }>(
+    const batch = (await client.query<{ b: string }>(
       `SELECT 'GLX-' || to_char(now() AT TIME ZONE $1, 'YYYYMMDD') || '-' || ${paddedSeq("gl_export_seq", 3)} AS b`, [GL_TIME_ZONE])).rows[0].b;
-    fresh = (await client.query<{ id: number }>(
+    const fresh = (await client.query<{ id: number }>(
       "UPDATE gl_postings SET export_batch = $1, exported_at = now(), exported_by = $2 WHERE id = ANY($3) AND export_batch IS NULL RETURNING id",
       [batch, actor, rows.map((r) => r.id)])).rows.length;
     const t = ledgerTotals(rows);
@@ -238,14 +235,8 @@ export async function pushLedger(f: LedgerFilter, format: ExportFormat, actor: s
         + `${money(t.debit)} debits, ${range}${f.type ? `, ${TRANSACTION_LABEL[f.type]} only` : ""}; ${plural(fresh, "line")} newly marked as pushed`,
       after: { format, from: f.from, to: f.to, type: f.type || null, lines: rows.length, journals: t.journals, debit: t.debit, credit: t.credit, newly_stamped: fresh },
     }], client);
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK").catch(() => {});
-    throw err;
-  } finally {
-    client.release();
-  }
-  return { rows, batch, fresh };
+    return { rows, batch, fresh };
+  });
 }
 
 /** The push, plus the file it sent: what the API and the MCP tool answer with. */

@@ -1,4 +1,4 @@
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 
 // The web app owns two databases: `customer` (insureds, submissions) and
 // `policy` (quotes, binders, policies, audit events).
@@ -30,3 +30,25 @@ export const pools: Record<DbName, Pool> = (globalPools.__pools ??= { customer: 
 
 export const customerDb = pools.customer;
 export const policyDb = pools.policy;
+
+/**
+ * `fn` in one transaction on a connection of its own: COMMIT when it returns, ROLLBACK when it throws (CR-190).
+ * A ROLLBACK that fails can't replace the error that caused it, and its connection is dropped rather than reused.
+ * A lock wait that gave up (lock_not_available, from a `lock_timeout`; CR-220) reads as someone else's change.
+ */
+export async function withTransaction<T>(pool: { connect(): Promise<PoolClient> }, fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  let broken = false;
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => { broken = true; });
+    if ((err as { code?: string }).code === "55P03") throw new Error("Someone else is changing this file right now. Try again in a moment.");
+    throw err;
+  } finally {
+    client.release(broken);
+  }
+}

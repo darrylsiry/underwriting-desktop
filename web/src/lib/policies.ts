@@ -3,7 +3,8 @@ import { isUuid } from "./text.ts";
 import { todayIso, whenDate } from "./time.ts";
 import { audit } from "./audit";
 import { bindBlockers, policyNumbers, subjectivityStatus, type SubjectivityStatus } from "./bind-rules";
-import { customerDb, policyDb } from "./db";
+import { customerDb, policyDb, withTransaction } from "./db";
+import { renewalEntity, renewalTable } from "./renewal-data.ts";
 import { accountingPeriod } from "./gl-journal";
 import { postPolicyBound } from "./ledger";
 import { renderBinderPdf, renderPolicyPdf, type PolicyDocument } from "./policy-pdf";
@@ -92,11 +93,7 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
   const boundAt = at ?? new Date();
   const today = todayIso(boundAt);
   const correlationId = crypto.randomUUID();   // shared by the bind's audit events and its ledger journal
-  const client = await policyDb.connect();
-  let policyId: string;
-  let q: QuoteForBinding;
-  try {
-    await client.query("BEGIN");
+  const { policyId, submissionId } = await withTransaction(policyDb, async (client) => {
     // Lock the quote so two clicks can't bind it twice.
     const found = (await client.query<QuoteForBinding>(
       `SELECT id, quote_number, version, status, submission_id, submission_ref, insured_id, insured_name,
@@ -104,7 +101,7 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
               premium, policy_fee, surplus_lines_tax, total, subjectivities, terms
        FROM quotes WHERE id = $1 FOR UPDATE`, [quoteId])).rows[0];
     if (!found) throw new Error("Quote not found");
-    q = found;
+    const q = found;
     // After the quote's lock: a reopen holds these locks while it commits, so a bind waiting here then finds the file in review (CR-182).
     const file = (await customerDb.query<{ status: string; kind: string; renewal_of: ExpiringPolicy | null; insured_id: string | null }>(
       "SELECT status, kind, renewal_of, insured_id FROM submissions WHERE id = $1", [q.submission_id])).rows[0];
@@ -130,7 +127,7 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
     };
     const [binderPdf, policyPdf] = await Promise.all([renderBinderPdf(doc), renderPolicyPdf(doc)]);
 
-    policyId = (await client.query<{ id: string }>(
+    const policyId = (await client.query<{ id: string }>(
       `INSERT INTO policies (policy_number, binder_number, quote_id, submission_id, insured_id, insured_name,
          effective_date, expiration_date, premium, policy_fee, surplus_lines_tax, total, subjectivities,
          binder_pdf, policy_pdf, bound_by, bound_at, renewed_from)
@@ -144,7 +141,7 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
     await client.query("UPDATE quotes SET status = 'bound', insured_id = $2 WHERE id = $1", [q.id, insuredId]);
     let renewalWas: string | undefined;
     if (renewedFrom) {  // the expiring policy is now renewed
-      const table = renewedFrom.source === "book" ? "book_policies" : "policies";
+      const table = renewalTable(renewedFrom.source);
       renewalWas = (await client.query<{ renewal_status: string }>(`SELECT renewal_status FROM ${table} WHERE id = $1 FOR UPDATE`, [renewedFrom.policy_id])).rows[0]?.renewal_status;
       await client.query(`UPDATE ${table} SET renewal_status = 'renewed' WHERE id = $1`, [renewedFrom.policy_id]);
     }
@@ -185,17 +182,12 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
       },
       // The expiring policy's own trail, which renewal.started began (CR-140).
       ...(renewedFrom ? [{
-        actor, action: "renewal.completed", entityType: renewedFrom.source === "book" ? "book_policy" as const : "policy" as const, entityId: renewedFrom.policy_id,
+        actor, action: "renewal.completed", entityType: renewalEntity(renewedFrom.source), entityId: renewedFrom.policy_id,
         summary: `${renewedFrom.policy_number}: renewed as ${doc.policyNumber}`, before: { renewal_status: renewalWas }, after: { renewal_status: "renewed", renewal_policy: doc.policyNumber },
         correlationId, occurredAt: at ?? undefined,
       }] : []),
     ], client);
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
-  }
-  return (await policiesForSubmission(q.submission_id)).find((p) => p.id === policyId)!;
+    return { policyId, submissionId: q.submission_id };
+  });
+  return (await policiesForSubmission(submissionId)).find((p) => p.id === policyId)!;
 }
