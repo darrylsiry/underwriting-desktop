@@ -6,7 +6,7 @@ import type Anthropic from "@anthropic-ai/sdk";
 import { auditSearch } from "./assistant-audit.ts";
 import { listMeta } from "./assistant-lists.ts";
 import { LOSS_RATIO_BASIS, claimsOnFile, policyLossRatio, teamSummary } from "./book-metrics.ts";
-import { daysUntil, loadDashboard } from "./dashboard";
+import { daysUntil, loadDashboard, submissionStages, submissionStagesById } from "./dashboard";
 import { customerDb, policyDb } from "./db";
 import { GL_TOOLS } from "./gl-mcp";
 import { journalDocument } from "./gl-service";
@@ -18,6 +18,7 @@ import { expiringOf, getBookPolicy } from "./renewals";
 import { search } from "./search";
 import { parseQuery } from "./search-terms";
 import { listRateVersions } from "./rating-api";
+import type { Decline } from "./file-closure";
 import type { Loss } from "./submission";
 import { getSubmission, submissionIdsReceivedBy } from "./submissions";
 import { isUuid } from "./text.ts";
@@ -42,6 +43,7 @@ const quoteSummary = (q: QuoteRow) => ({
   quote_number: q.quote_number, version: q.version, status: q.status, insured: q.insured_name, submission: q.submission_ref,
   effective_date: q.effective_date, expiration_date: q.expiration_date, valid_until: q.valid_until, premium: money(q.premium), total: money(q.total),
   rate_version: q.rate_version, issued_by: q.issued_by, issued_at: q.issued_at.toISOString(), has_renewal_memo: q.has_memo,
+  closed: q.closed ?? null,   // why it closed as not taken; "Declined: …" when its file was declined (CR-189)
   url: `/quotes/${q.id}`, pdf_url: `/quotes/${q.id}/pdf`, memo_url: q.has_memo ? `/quotes/${q.id}/memo` : null, workbench_url: `/submissions/${q.submission_id}/workbench`,
 });
 const policySummary = (p: PolicyRow) => ({
@@ -49,6 +51,7 @@ const policySummary = (p: PolicyRow) => ({
   effective_date: p.effective_date, expiration_date: p.expiration_date, premium: money(p.premium), total: money(p.total),
   open_subjectivities: p.subjectivities.filter((s) => s.status === "open").map((s) => ({ text: s.text, due: s.due_date })),
   bound_by: p.bound_by, bound_at: p.bound_at.toISOString(), renewal_status: p.renewal_status, renewed_from: p.renewed_from?.policy_number ?? null,
+  non_renewal: p.non_renewal ?? null,   // why it won't renew, who said so and when (CR-189)
   url: `/policies/${p.id}`, binder_pdf_url: `/policies/${p.id}/binder`, policy_pdf_url: `/policies/${p.id}/policy`,
   workbench_url: `/submissions/${p.submission_id}/workbench`, audit_url: `/audit?submission=${p.submission_id}`,
 });
@@ -109,7 +112,7 @@ export const APP_TOOLS: AppTool[] = [
   },
   {
     name: "search_app",
-    description: "Find anything by name or identifier: insureds (customers), submissions (SUB-0012), quotes (Q-2026-0004, optionally with a version like 'Q-2026-0004 v2'), policies (GL-26-00020), binders (BND-26-00020), producers, FEINs or class codes. Returns the matching records with their URLs. Start here whenever a question names a company or a number.",
+    description: "Find anything by name or identifier: insureds (customers), submissions (SUB-0012), quotes (Q-2026-0004, optionally with a version like 'Q-2026-0004 v2'), policies (GL-26-00020), binders (BND-26-00020), prior-system policies (GL-25-7xxxx, in prior_system_policies), producers, FEINs or class codes. Returns the matching records with their URLs. Start here whenever a question names a company or a number.",
     input_schema: { type: "object", properties: { query: { type: "string", description: "A name, part of a name, or an identifier" } }, required: ["query"] },
     run: async ({ query }) => {
       const q = parseQuery(str(query));
@@ -120,35 +123,37 @@ export const APP_TOOLS: AppTool[] = [
         submissions: r.submissions.map((s) => ({ reference: s.reference, applicant: s.applicant_name, status: s.status, class_code: s.class_code, agency: s.agency, received_at: s.received_at.toISOString(), url: `/submissions/${s.id}`, workbench_url: `/submissions/${s.id}/workbench` })),
         quotes: r.quotes.map((x) => ({ quote: `${x.quote_number} v${x.version}`, status: x.status, insured: x.insured_name, submission: x.submission_ref, total: money(x.total), issued_at: x.issued_at.toISOString(), url: `/quotes/${x.id}` })),
         policies: r.policies.map((p) => ({ policy_number: p.policy_number, binder_number: p.binder_number, insured: p.insured_name, effective_date: p.effective_date, total: money(p.total), url: `/policies/${p.id}` })),
+        // The prior-system book, as the search page lists it (CR-196).
+        prior_system_policies: r.bookPolicies.map((p) => ({ policy_number: p.policy_number, insured: p.insured_name, effective_date: p.effective_date, premium: money(p.premium), url: `/policies/book/${p.id}` })),
       };
     },
   },
   {
     name: "list_submissions",
-    description: "Submissions (new business and renewals) newest first, with where each one stands: intake review, accepted, rated, quoted or bound. Filter by status, kind or underwriter.",
+    description: "Submissions (new business and renewals) newest first, with where each one stands in the words the pages use (stage: needs review, not rated, referrals open, ready to quote, quoted, expired, not taken, bound or declined) and, for a declined file, why (decline). Filter by status, kind or underwriter.",
     input_schema: { type: "object", properties: {
-      status: { type: "string", enum: ["needs_review", "accepted"], description: "needs_review = still in intake review; accepted = with underwriting" },
+      status: { type: "string", enum: ["needs_review", "accepted", "declined"], description: "needs_review = in intake review (a file reopened for corrections too); accepted = with underwriting; declined = ended without a bind" },
       kind: { type: "string", enum: ["new", "renewal"] }, underwriter: UNDERWRITER, limit: { type: "integer", description: "Default 50, max 200" } } },
     run: async (a) => {
-      const { rows } = await customerDb.query<{ id: string; reference: string; applicant_name: string; status: string; kind: string; received_by: string; received_at: Date; class_code: string | null; state: string | null; gross_receipts: string | null; agency: string | null; rated_total: string | null; rate_version: string | null; total_matching: number }>(
-        `SELECT count(*) OVER ()::int AS total_matching, s.id, s.reference, s.applicant_name, s.status, s.kind, s.received_by, s.received_at,
+      const { rows } = await customerDb.query<{ id: string; reference: string; applicant_name: string; status: string; kind: string; received_by: string; received_at: Date; class_code: string | null; state: string | null; gross_receipts: string | null; agency: string | null; rated_total: string | null; rate_version: string | null; decline: Decline | null; total_matching: number }>(
+        `SELECT count(*) OVER ()::int AS total_matching, s.id, s.reference, s.applicant_name, s.status, s.kind, s.received_by, s.received_at, s.decline,
                 s.data->'operations'->>'class_code' AS class_code, s.data->'applicant'->>'state' AS state, s.data->'operations'->>'gross_receipts' AS gross_receipts,
                 s.data->'producer'->>'agency' AS agency, w.last_rating->>'total' AS rated_total, w.last_rating->>'rate_version' AS rate_version
          FROM submissions s LEFT JOIN worksheets w ON w.submission_id = s.id
          WHERE ($1::text IS NULL OR s.status = $1) AND ($2::text IS NULL OR s.kind = $2) AND ($3::text IS NULL OR s.received_by = $3)
          ORDER BY s.received_at DESC LIMIT $4`, [str(a.status) || null, str(a.kind) || null, str(a.underwriter) || null, int(a.limit, 50)]);
       const ids = rows.map((r) => r.id);
-      const [quotes, policies] = await Promise.all([
-        policyDb.query<{ submission_id: string; issued: number; bound: number }>("SELECT submission_id, count(*) FILTER (WHERE status = 'issued')::int AS issued, count(*) FILTER (WHERE status = 'bound')::int AS bound FROM quotes WHERE submission_id::text = ANY($1) GROUP BY 1", [ids]),
+      // The stage as the Submissions page shows it, so a reopened file reads Needs review, not quoted (CR-189).
+      const [stages, policies] = await Promise.all([
+        submissionStagesById(ids),
         policyDb.query<{ submission_id: string; policy_number: string; id: string }>("SELECT submission_id, policy_number, id FROM policies WHERE submission_id::text = ANY($1)", [ids]),
       ]);
-      const q = new Map(quotes.rows.map((r) => [r.submission_id, r]));
       const p = new Map(policies.rows.map((r) => [r.submission_id, r]));
       return {
         ...listMeta(rows.length, rows[0]?.total_matching ?? 0, "submissions"),
         submissions: rows.map((s) => ({
           reference: s.reference, applicant: s.applicant_name, kind: s.kind, status: s.status,
-          stage: s.status === "declined" ? "declined" : p.has(s.id) ? `bound as ${p.get(s.id)!.policy_number}` : q.get(s.id)?.issued ? "quoted" : s.rated_total ? "rated" : s.status === "accepted" ? "accepted, not rated" : "intake review",
+          stage: stages.get(s.id)?.label ?? null, decline: s.decline ?? null,
           class_code: s.class_code, state: s.state, gross_receipts: s.gross_receipts ? Number(s.gross_receipts) : null, agency: s.agency,
           rated_total: s.rated_total ? money(s.rated_total) : null, rate_version: s.rate_version, underwriter: s.received_by, received_at: s.received_at.toISOString(),
           url: `/submissions/${s.id}`, workbench_url: `/submissions/${s.id}/workbench`, policy_url: p.has(s.id) ? `/policies/${p.get(s.id)!.id}` : null,
@@ -158,13 +163,13 @@ export const APP_TOOLS: AppTool[] = [
   },
   {
     name: "get_submission",
-    description: "Everything about one submission: the applicant, operations, coverage requested, producer, losses, intake warnings, the underwriting worksheet (rating inputs, schedule, last rating with its factor-by-factor worksheet, referrals open or cleared, ready to quote?), its quotes, its policy, and for a renewal the expiring policy. A referral marked raised_since_bind comes from a rule added after the file was bound and needs no action. Use to explain how a risk was rated or what is holding it up.",
+    description: "Everything about one submission: where it stands (stage, as the pages show it), why it was declined (decline), the applicant, operations, coverage requested, producer, losses, intake warnings, the underwriting worksheet (rating inputs, schedule, last rating with its factor-by-factor worksheet, referrals open or cleared, ready to quote?), its quotes, its policy, and for a renewal the expiring policy. A referral marked raised_since_bind comes from a rule added after the file was bound and needs no action. Use to explain how a risk was rated or what is holding it up.",
     input_schema: { type: "object", properties: { reference_or_id: { type: "string", description: "SUB-0012 or the submission id" } }, required: ["reference_or_id"] },
     run: async (a, ctx) => {
       const id = await submissionIdFor(str(a.reference_or_id));
       const sub = id ? await getSubmission(id) : null;
       if (!sub) return { error: `No submission ${str(a.reference_or_id)}` };
-      const [ws, active, quotes, policies] = await Promise.all([getWorksheet(sub.id), activeRateVersion(), quotesForSubmission(sub.id), policiesForSubmission(sub.id)]);
+      const [ws, active, quotes, policies, stages] = await Promise.all([getWorksheet(sub.id), activeRateVersion(), quotesForSubmission(sub.id), policiesForSubmission(sub.id), submissionStages([sub])]);
       const exp = expiringOf(sub);
       let worksheet: unknown = null;
       if (ws) {
@@ -183,7 +188,8 @@ export const APP_TOOLS: AppTool[] = [
         };
       }
       return {
-        reference: sub.reference, status: sub.status, kind: sub.kind, applicant: sub.data.applicant, operations: sub.data.operations, coverage_requested: sub.data.policy,
+        reference: sub.reference, status: sub.status, stage: stages.get(sub.id)?.label ?? null, decline: sub.decline ?? null,   // as the pages show them (CR-189)
+        kind: sub.kind, applicant: sub.data.applicant, operations: sub.data.operations, coverage_requested: sub.data.policy,
         producer: sub.data.producer, prior_insurance: sub.data.prior, loss_history: sub.data.loss_history,
         intake: { warnings: sub.extraction.warnings, missing_for_rating: sub.extraction.missing_for_rating, corrected_fields: sub.corrected_fields, documents: sub.extraction.documents.map((d) => d.filename), reviewed_by: sub.reviewed_by },
         underwriter: sub.received_by, received_at: sub.received_at.toISOString(), insured_url: sub.insured_id ? `/insureds/${sub.insured_id}` : null,
@@ -292,7 +298,7 @@ export const APP_TOOLS: AppTool[] = [
   },
   {
     name: "renewals_due",
-    description: "Policies expiring within N days (default 90) that still need renewing, prior-system and UW Desktop, with premium, losses, each policy's loss_ratio (on loss_ratio_basis, as the pages show it: quote it rather than dividing incurred by premium yourself), renewal status (not started, in progress) and the link to start or continue the renewal. Policies already renewed are left out and counted in already_renewed, matching the list on /book?due=N. Optionally one underwriter.",
+    description: "Policies expiring within N days (default 90) that still need renewing, prior-system and UW Desktop, with premium, losses, each policy's loss_ratio (on loss_ratio_basis, as the pages show it: quote it rather than dividing incurred by premium yourself), renewal status (not started, in progress) and the link to start or continue the renewal. Policies already renewed or marked non-renewed are left out and counted in already_renewed and non_renewed, matching the list on /book?due=N. Optionally one underwriter.",
     input_schema: { type: "object", properties: { days: { type: "integer", description: "Window in days from today; default 90" }, underwriter: UNDERWRITER } },
     run: async (a, ctx) => {
       const days = int(a.days, 90, 400);
@@ -311,7 +317,9 @@ export const APP_TOOLS: AppTool[] = [
         ...desk.rows.filter((p) => !uw || owners.get(p.submission_id)?.owner === uw).map((p) => ({ source: "UW Desktop", policy_number: p.policy_number, insured: p.insured_name, underwriter: owners.get(p.submission_id)?.owner ?? "", class: null, states: null, producer: null, effective_date: p.effective_date, expiration_date: p.expiration_date, days_left: daysUntil(p.expiration_date, ctx.today), premium: money(p.premium), ...(owners.get(p.submission_id)?.claims ?? claimsOnFile(null)), loss_ratio: policyLossRatio((owners.get(p.submission_id)?.claims ?? claimsOnFile(null)).incurred, p.premium), renewal_status: p.renewal_status, renewal_url: p.renewal_submission_id ? `/submissions/${p.renewal_submission_id}/renewal` : null, url: `/policies/${p.id}` })),
       ].sort((x, y) => x.expiration_date.localeCompare(y.expiration_date));
       const rows = all.filter((r) => r.renewal_status !== "renewed" && r.renewal_status !== "non_renewed");
-      return { window_days: days, as_of: ctx.today, count: rows.length, already_renewed: all.length - rows.length, expiring_premium: money(rows.reduce((s, r) => s + r.premium, 0)), loss_ratio_basis: LOSS_RATIO_BASIS, policies: rows, list_url: `/book?due=${days}` };
+      // Each kind left out is counted as itself (CR-188).
+      const left = (status: string) => all.filter((r) => r.renewal_status === status).length;
+      return { window_days: days, as_of: ctx.today, count: rows.length, already_renewed: left("renewed"), non_renewed: left("non_renewed"), expiring_premium: money(rows.reduce((s, r) => s + r.premium, 0)), loss_ratio_basis: LOSS_RATIO_BASIS, policies: rows, list_url: `/book?due=${days}` };
     },
   },
   ...GL_TOOLS.filter((t) => t.annotations?.readOnlyHint).map<AppTool>((t) => ({

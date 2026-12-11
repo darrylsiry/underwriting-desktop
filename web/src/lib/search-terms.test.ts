@@ -19,3 +19,12 @@ test("LIKE wildcards in input are escaped", () => {
 test("too-short input is ignored", () => {
   assert.equal(parseQuery(" a "), null);
 });
+
+test("a FEIN typed without its dash is still a FEIN, in the stored form (CR-205)", () => {
+  const q = parseQuery("864410273");
+  assert.equal(q?.reference, "fein");
+  assert.equal(q?.text, "86-4410273");
+  assert.equal(q?.like, "%86-4410273%");
+  assert.equal(parseQuery(" 86-4410273 ")?.text, "86-4410273");
+  assert.equal(parseQuery("8644102731")?.reference, null, "ten digits aren't a FEIN");
+});

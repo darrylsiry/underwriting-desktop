@@ -17,18 +17,21 @@ const LIMIT = 25;
  * everything else is a case-insensitive substring match, newest first.
  */
 export async function search(q: Query): Promise<SearchResults> {
+  // A FEIN matches whatever punctuation it was stored with: an intake keeps the FEIN as extracted (CR-205).
+  const feinDigits = q.reference === "fein" ? q.text.replace(/\D/g, "") : null;
   const [insureds, submissions, quotes, policies, bookPolicies] = await Promise.all([
     customerDb.query<InsuredHit>(
       `SELECT id, name, fein, state FROM insureds
-       WHERE name ILIKE $1 OR fein ILIKE $1
-       ORDER BY (fein = $2) DESC, name LIMIT ${LIMIT}`, [q.like, q.text]),
+       WHERE name ILIKE $1 OR fein ILIKE $1 OR regexp_replace(fein, '[^0-9]', '', 'g') = $3::text
+       ORDER BY (fein = $2) DESC, name LIMIT ${LIMIT}`, [q.like, q.text, feinDigits]),
     customerDb.query<SubmissionHit>(
       `SELECT id, reference, applicant_name, status, data->'operations'->>'class_code' AS class_code,
               data->'producer'->>'agency' AS agency, received_at
        FROM submissions
        WHERE reference ILIKE $1 OR applicant_name ILIKE $1 OR data->'producer'->>'agency' ILIKE $1
-          OR data->'applicant'->>'fein' = $2 OR data->'operations'->>'class_code' = $2
-       ORDER BY (upper(reference) = upper($2)) DESC, received_at DESC LIMIT ${LIMIT}`, [q.like, q.text]),
+          OR data->'applicant'->>'fein' = $2 OR regexp_replace(data->'applicant'->>'fein', '[^0-9]', '', 'g') = $3::text
+          OR data->'operations'->>'class_code' = $2
+       ORDER BY (upper(reference) = upper($2)) DESC, received_at DESC LIMIT ${LIMIT}`, [q.like, q.text, feinDigits]),
     policyDb.query<QuoteHit>(
       `SELECT id, quote_number, version, status, valid_until::text, insured_name, submission_ref, total, issued_at
        FROM quotes

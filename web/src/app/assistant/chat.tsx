@@ -3,7 +3,8 @@
 import { ServiceError, describeServiceError, errorDetailOf } from "@/lib/service-errors";
 import { useEffect, useRef, useState } from "react";
 import { Markdown } from "@/components/markdown";
-import type { AssistantEvent, Turn } from "@/lib/assistant";
+import type { AssistantEvent } from "@/lib/assistant";
+import { chatHistory } from "./history";
 
 type ToolStep = { id: string; name: string; input: unknown; ms?: number; ok?: boolean };
 type Message = { role: "user" | "assistant"; text: string; steps: ToolStep[]; error?: string; pending?: boolean; meta?: string };
@@ -39,7 +40,7 @@ export function AssistantChat({ user, model, enabled, suggestions, initialQuesti
     if (!q || busy) return;
     setInput("");
     setBusy(true);
-    const history: Turn[] = earlier.filter((m) => !m.error && !m.pending).map((m) => ({ role: m.role, text: m.text }));
+    const history = chatHistory(earlier);   // CR-245: a failed answer's question stays behind too
     setMessages((prev) => [...prev, { role: "user", text: q, steps: [] }, { role: "assistant", text: "", steps: [], pending: true }]);
     const update = (fn: (m: Message) => Message) => setMessages((prev) => prev.map((m, i) => (i === prev.length - 1 ? fn(m) : m)));
     const stop = new AbortController();

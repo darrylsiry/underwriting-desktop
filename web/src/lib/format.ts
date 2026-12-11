@@ -20,6 +20,6 @@ export const moneySigned = (n: number): string => `${n >= 0 ? "+" : "-"}$${Math.
 export const factorText = (v: string | number): string =>
   Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
 
-/** Short, for a tile: `$1.28M`, `$243K`, `$9,500`. */
+/** Short, for a tile: `$1.28M`, `$243K`, `$9,500`. Millions from $999,500, which would otherwise round to `$1000K` (CR-257). */
 export const moneyShort = (n: number): string =>
-  n >= 1_000_000 ? `$${(n / 1_000_000).toFixed(2)}M` : n >= 10_000 ? `$${Math.round(n / 1000)}K` : money(n);
+  n >= 999_500 ? `$${(n / 1_000_000).toFixed(2)}M` : n >= 10_000 ? `$${Math.round(n / 1000)}K` : money(n);

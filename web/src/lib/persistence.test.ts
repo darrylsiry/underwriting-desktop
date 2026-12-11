@@ -964,3 +964,67 @@ test("a live quote the corrected file no longer matches becomes a task to issue 
   assert.equal(await liveQuoteDrift(await fresh(clean.sub.id)), null);
   assert.match((await taskFor(clean.quote.id))?.title ?? "", /^Chase bind order/);
 });
+
+// ---- The assistant's tools and search agree with the pages (CR-188, CR-189, CR-196, CR-205) ----
+
+test("the assistant's search finds prior-system policies too (CR-196)", options, async () => {
+  const r = await tool("search_app").run({ query: "Red Rock" }, toolCtx as never) as { prior_system_policies?: { policy_number: string; premium: number; url: string }[] };
+  const hit = r.prior_system_policies?.find((p) => p.policy_number === "GL-25-70001");
+  assert.ok(hit, "GL-25-70001 is in the results");
+  const row = (await policyDb.query<{ id: string; premium: number }>("SELECT id, premium::float8 AS premium FROM book_policies WHERE policy_number = 'GL-25-70001'")).rows[0];
+  assert.equal(hit.premium, row.premium);
+  assert.equal(hit.url, `/policies/book/${row.id}`);
+});
+
+test("renewals_due counts renewed and non-renewed policies apart (CR-188)", options, async () => {
+  const uw = "underwriter-cr188";
+  for (const status of ["renewed", "non_renewed", "not_started"]) {
+    await policyDb.query("UPDATE book_policies SET underwriter = $2, renewal_status = $3 WHERE id = $1", [await bookPolicy(), uw, status]);
+  }
+  const due = await tool("renewals_due").run({ underwriter: uw }, toolCtx as never) as { count: number; already_renewed: number; non_renewed: number };
+  assert.deepEqual({ count: due.count, already_renewed: due.already_renewed, non_renewed: due.non_renewed }, { count: 1, already_renewed: 1, non_renewed: 1 });
+});
+
+test("the assistant sees why a file ended, lists declined files, and reads a reopened quoted file as the pages do (CR-189)", options, async () => {
+  const sub = await ratedSubmission();
+  await issueQuote(sub, period(), ACTOR);
+  await declineSubmission(await fresh(sub.id), { reason: "Outside appetite", note: "Torch work" }, ACTOR);
+  const got = await tool("get_submission").run({ reference_or_id: sub.reference }, toolCtx as never) as {
+    stage: string; decline: { reason: string; note: string; by: string } | null; quotes: { closed: { reason: string } | null }[] };
+  assert.deepEqual([got.decline?.reason, got.decline?.note, got.decline?.by], ["Outside appetite", "Torch work", ACTOR]);
+  assert.equal(got.stage, "Declined");
+  assert.equal(got.quotes[0].closed?.reason, "Declined: Outside appetite");
+
+  const list = tool("list_submissions");
+  assert.ok((list.input_schema.properties as { status: { enum: string[] } }).status.enum.includes("declined"));
+  type Listed = { submissions: { reference: string; stage: string; decline: { reason: string } | null }[] };
+  const declined = await list.run({ status: "declined", limit: 200 }, toolCtx as never) as Listed;
+  assert.ok(declined.submissions.length && declined.submissions.every((s) => s.stage === "Declined"));
+  assert.equal(declined.submissions.find((s) => s.reference === sub.reference)?.decline?.reason, "Outside appetite");
+
+  const { sub: reopened } = await reopenedQuoted();
+  const inReview = await list.run({ status: "needs_review", limit: 200 }, toolCtx as never) as Listed;
+  const row = inReview.submissions.find((s) => s.reference === reopened.reference);
+  assert.equal(row?.stage, (await submissionStagesById([reopened.id])).get(reopened.id)?.label);
+  assert.match(row?.stage ?? "", /^Needs review/);
+
+  const bound = await ratedSubmission();
+  const policy = await bindQuote((await issueQuote(bound, period(), ACTOR)).id, new Set(), ACTOR);
+  await nonRenewPolicy("desktop", policy.id, { reason: "Loss history" }, ACTOR);
+  const p = await tool("get_policy").run({ policy: policy.policy_number }, toolCtx as never) as { non_renewal: { reason: string } | null };
+  assert.equal(p.non_renewal?.reason, "Loss history");
+});
+
+test("a FEIN finds its customer and submissions with or without the dash (CR-205)", options, async () => {
+  type Found = { insureds: { fein: string }[]; submissions: { reference: string }[] };
+  const find = async (query: string) => await tool("search_app").run({ query }, toolCtx as never) as Found;
+  const sub = await newSubmission();
+  const fein = String(sub.data.applicant.fein);
+  const bare = fein.replace("-", "");
+  const r = await find(bare);
+  assert.ok(r.insureds.some((i) => i.fein === fein), "the customer");
+  assert.ok(r.submissions.some((s) => s.reference === sub.reference), "the submission");
+  // A FEIN extracted without its dash is found by the dashed form too.
+  await customerDb.query("UPDATE submissions SET data = jsonb_set(data, '{applicant,fein}', to_jsonb($2::text)) WHERE id = $1", [sub.id, bare]);
+  assert.ok((await find(fein)).submissions.some((s) => s.reference === sub.reference));
+});

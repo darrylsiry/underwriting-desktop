@@ -53,3 +53,21 @@ test("a fence indented under a bullet stays a block with its columns, and ends t
 test("a paragraph stops at an indented fence", () => {
   assert.deepEqual(parseMarkdown("Some text\n  ```\n  code\n  ```").map((b) => b.type), ["paragraph", "code"]);
 });
+
+test("underscores inside a word are part of it, not italics (CR-207)", () => {
+  assert.deepEqual(parseInline("the loss_ratio_basis field"), [{ type: "text", text: "the loss_ratio_basis field" }]);
+  assert.deepEqual(parseInline("see renewal_memo_v2.pdf and _this_."), [
+    { type: "text", text: "see renewal_memo_v2.pdf and " }, { type: "em", children: [{ type: "text", text: "this" }] }, { type: "text", text: "." },
+  ]);
+});
+
+test("a link keeps only a safe target; anything else stays plain text (CR-231)", () => {
+  const types = (s: string) => parseInline(s).map((n) => n.type);
+  for (const bad of ["[x](javascript:location='//e.example')", "[x](JavaScript:alert(1))", "[x](data:text/html,hi)", "[x](vbscript:msgbox)", "[x](//e.example/path)", "[x](/\\e.example)"]) {
+    assert.ok(!types(bad).includes("link"), bad);
+    assert.equal(inlineText(parseInline(bad)), bad, `${bad} reads as written`);
+  }
+  for (const good of ["[SUB-0012](/submissions/abc)", "[top](#summary)", "[docs](https://example.com/a)", "[site](http://example.com)", "[mail](mailto:uw@example.com)"]) {
+    assert.deepEqual(types(good), ["link"], good);
+  }
+});

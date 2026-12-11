@@ -34,3 +34,9 @@ test("a factor shows every decimal it has, so the premium column can be reproduc
   assert.equal(factorText("1.1250"), "1.125");
   assert.equal(factorText(0.9875), "0.9875");
 });
+
+test("an amount just under a million reads in millions, not as a thousand thousands (CR-257)", () => {
+  assert.equal(moneyShort(999_600), "$1.00M");
+  assert.equal(moneyShort(999_999.99), "$1.00M");
+  assert.equal(moneyShort(999_499), "$999K");
+});

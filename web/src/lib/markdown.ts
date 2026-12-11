@@ -18,7 +18,12 @@ export type Block =
   | { type: "quote"; children: Inline[] }
   | { type: "rule" };
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+?\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*?\*)|(_[^_\s][^_]*?_)/;
+// `_` italics only where no letter or digit touches the outer side, so loss_ratio_basis stays a word (CR-207).
+const INLINE = /(`[^`]+`)|(\*\*[^*]+?\*\*)|(\[[^\]]+\]\([^)\s]+\))|(\*[^*\s][^*]*?\*)|((?<![\p{L}\p{N}])_[^_\s][^_]*?_(?![\p{L}\p{N}]))/u;
+
+// CR-231: a link only to a page here (`/`, not `//` or `/\`, which leave the site), a fragment, the web or mail.
+// Anything else (javascript:, data: and the like) stays plain text, whatever the renderer would make of it.
+const SAFE_HREF = /^(?:\/(?![/\\])|#|https?:\/\/|mailto:)/i;
 
 export function parseInline(text: string): Inline[] {
   const out: Inline[] = [];
@@ -32,7 +37,8 @@ export function parseInline(text: string): Inline[] {
     else if (m[2]) out.push({ type: "strong", children: parseInline(tok.slice(2, -2)) });
     else if (m[3]) {
       const close = tok.indexOf("](");
-      out.push({ type: "link", href: tok.slice(close + 2, -1), children: parseInline(tok.slice(1, close)) });
+      const href = tok.slice(close + 2, -1);
+      out.push(SAFE_HREF.test(href) ? { type: "link", href, children: parseInline(tok.slice(1, close)) } : { type: "text", text: tok });
     } else out.push({ type: "em", children: parseInline(tok.slice(1, -1)) });
     rest = rest.slice(m.index + tok.length);
   }

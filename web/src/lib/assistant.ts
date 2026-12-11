@@ -73,8 +73,10 @@ export async function* askAssistant(
   const create = deps.create ?? defaultCreate;
   const tools = deps.tools ?? (await import("./assistant-tools")).APP_TOOLS;
   const model = deps.model ?? ASSISTANT_MODEL;
+  const earlier = history.filter((t) => t.text.trim()).slice(-12);   // the API refuses an empty message (CR-176)
+  while (earlier[0]?.role === "assistant") earlier.shift();   // a cut can land on an answer; the request opens with a question (CR-245)
   const messages: Anthropic.Beta.Messages.BetaMessageParam[] = [
-    ...history.filter((t) => t.text.trim()).slice(-12).map((t) => ({ role: t.role, content: t.text })),   // the API refuses an empty message (CR-176)
+    ...earlier.map((t) => ({ role: t.role, content: t.text })),
     { role: "user", content: `Context: today is ${ctx.today}; the person asking is signed in as ${ctx.actor}.\n\n${question}` },
   ];
   const deadlineMs = deps.deadlineMs ?? QUESTION_DEADLINE_MS;

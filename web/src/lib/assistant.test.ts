@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { askAssistant, type AssistantEvent, type Create } from "./assistant.ts";
+import { askAssistant, type AssistantEvent, type Create, type Turn } from "./assistant.ts";
 import type { AppTool } from "./assistant-tools.ts";
 
 const ctx = { actor: "underwriter1", origin: "https://example.test", today: "2026-10-30" };
@@ -114,4 +114,23 @@ test("a blank turn in the history never reaches the model (CR-176)", async () =>
   };
   for await (const _ of askAssistant("Next?", [{ role: "user", text: "hi" }, { role: "assistant", text: "  " }], ctx, { create, tools })) void _;
   assert.equal(seen[0].messages.length, 2);
+});
+
+test("however the history was cut, the request opens with a question, not an answer (CR-245)", async () => {
+  const seen: Parameters<Create>[0][] = [];
+  const create: Create = async (params) => {
+    seen.push(params);
+    return message({ stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] });
+  };
+  // 13 turns from a chat that kept a stopped question: two user turns in a row, so the last 12 begin with an answer.
+  const history = [
+    { role: "user", text: "q1" }, { role: "assistant", text: "a1" }, { role: "user", text: "stopped" },
+    ...[2, 3, 4, 5, 6].flatMap((n) => [{ role: "user", text: `q${n}` }, { role: "assistant", text: `a${n}` }]),
+  ] as Turn[];
+  assert.equal(history.length, 13);
+  for await (const _ of askAssistant("Next?", history, ctx, { create, tools })) void _;
+  const roles = seen[0].messages.map((m) => m.role);
+  assert.equal(roles[0], "user");
+  assert.equal(roles.at(-1), "user");
+  assert.equal(String(seen[0].messages.at(-1)!.content).endsWith("Next?"), true);
 });
