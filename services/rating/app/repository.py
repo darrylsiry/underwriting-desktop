@@ -19,6 +19,13 @@ def active_version_id() -> int:
     return row["id"]
 
 
+def active_version_label() -> str | None:
+    """CR-230: what /health reports, in one query rather than loading every rate table."""
+    with pool.connection() as conn:
+        row = conn.execute("SELECT label FROM rate_versions WHERE status = 'active'").fetchone()
+    return row["label"] if row else None
+
+
 def load_tables(version_id: int | None = None) -> RateTables:
     version_id = version_id or active_version_id()
     with pool.connection() as conn:
@@ -137,10 +144,14 @@ def _check_storable(edit: Edit, column: str, value: Decimal) -> None:
     silently round one with too many decimals, leaving the audit naming a rate that never priced anything (CR-105)."""
     precision, scale = COLUMN_SIZE[(edit.kind, column)]
     what = f"{_entity(edit)}: {column.replace('_', ' ')}"
+    fee = edit.kind == "parameter" and edit.ident[0].endswith("_fee")
     if not value.is_finite():
         raise ValueError(f"{what} must be a number")
-    if value <= 0:
-        raise ValueError(f"{_entity(edit)}: values must be greater than zero")
+    if value < 0 or (value == 0 and not fee):   # CR-218: the engine charges no fee for a fee of zero
+        raise ValueError(f"{_entity(edit)}: values must be {'zero or more' if fee else 'greater than zero'}")
+    # CR-204: rating charges both in whole dollars, so 249.50 would be charged as $250 under an audit saying 249.50.
+    if (fee or (edit.kind, column) == ("class", "min_premium")) and value != value.to_integral_value():
+        raise ValueError(f"{what} must be in whole dollars: rating charges it rounded to the dollar")
     # The screen holds a fraction, so 5 typed for 5% would tax every quote in that state at 500% (CR-143).
     if edit.kind == "parameter" and edit.ident[0].startswith("sl_tax.") and value >= 1:
         raise ValueError(f"{_entity(edit)}: enter a fraction: 0.05 for 5%")
@@ -321,7 +332,8 @@ def discard(version_id: int, actor: str, reason: str) -> None:
     with _transaction() as conn:
         version = _lock_draft(conn, version_id)
         conn.execute("UPDATE rate_versions SET status = 'discarded' WHERE id = %s", (version_id,))
-        _audit(conn, version_id, actor, "discard", before={"status": "draft"}, after={"status": "discarded", "label": version["label"]}, reason=reason)
+        # CR-246: the status is the only change; the row's version_id names the label, which both audit views show.
+        _audit(conn, version_id, actor, "discard", before={"status": version["status"]}, after={"status": "discarded"}, reason=reason)
 
 
 def audit_trail(version_id: int | None = None, limit: int = 200,

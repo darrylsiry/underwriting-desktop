@@ -113,11 +113,8 @@ class RateTableAuditEntry(BaseModel):
 def health():
     with db.pool.connection() as conn:
         conn.execute("SELECT 1")
-    try:
-        active = repository.load_tables().version_label
-    except LookupError:  # no active version yet: still healthy, nothing to rate with
-        active = None
-    return {"service": "rating", "status": "ok", "database": "ok", "active_rate_version": active}
+    # CR-230: one query for the label; None when there is no active version yet (still healthy, nothing to rate with).
+    return {"service": "rating", "status": "ok", "database": "ok", "active_rate_version": repository.active_version_label()}
 
 
 class RateRequest(RatingInput):

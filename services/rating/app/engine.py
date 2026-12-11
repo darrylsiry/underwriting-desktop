@@ -80,6 +80,20 @@ def _money(x: Decimal) -> Decimal:
     return x.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
+def _rate_text(rate: Decimal) -> str:
+    """CR-208: two decimals, or every one the rate has (9.4049), so the worksheet shows the rate that priced it."""
+    return f"{rate:.{max(2, -Decimal(rate).normalize().as_tuple().exponent)}f}"
+
+
+def _deductible_detail(table: FactorTable, deductible: Decimal, label: str) -> str:
+    """CR-255: the lowest band is worded for no deductible, yet $1-$999 falls in it too. Word that from the table."""
+    bounds = sorted(Decimal(k) for k in table.entries) if table.kind == "band" else []
+    above = [b for b in bounds if b > deductible]
+    if deductible > 0 and bounds and bounds[0] == 0 and len(bounds) - len(above) == 1 and above:
+        return f"Under ${above[0]:,.0f}"
+    return label
+
+
 def rate(tables: RateTables, inp: RatingInput) -> RatingResult:
     cls = tables.classes.get(inp.class_code)
     if cls is None:
@@ -89,7 +103,7 @@ def rate(tables: RateTables, inp: RatingInput) -> RatingResult:
     premium = cls["base_rate"] * inp.gross_receipts / 1000
     lines.append(WorksheetLine(
         step="Base premium",
-        detail=f"{cls['description']}: ${Decimal(cls['base_rate']):.2f} per $1,000 × ${inp.gross_receipts:,.0f} receipts",  # UX-030
+        detail=f"{cls['description']}: ${_rate_text(cls['base_rate'])} per $1,000 × ${inp.gross_receipts:,.0f} receipts",  # UX-030
         premium=_money(premium),
     ))
 
@@ -119,6 +133,8 @@ def rate(tables: RateTables, inp: RatingInput) -> RatingResult:
         ("Working height", "height_ft", inp.max_height_ft),
     ]:
         value, label = factor(name, key)
+        if name == "deductible":
+            label = _deductible_detail(tables.factors[name], inp.deductible, label)
         apply(step, value, label)
 
     if inp.subcontracted_pct > 0 and not inp.subcontractor_coi_required:

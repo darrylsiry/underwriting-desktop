@@ -1142,3 +1142,62 @@ test("gl_push with a custom period and no dates is refused and opens no batch; g
   assert.equal(summary.isError, true);
   assert.match(summary.content[0].text, /unknown argument constructor/);
 });
+
+/**
+ * CR-242, CR-236: the rating service's tables for an active version of these tests' own, then the usual stub
+ * again. Every other test's lookup of version 1 finds no tables, so it rates as before the check existed.
+ */
+function serveRateTables(): () => void {
+  const stub = globalThis.fetch;
+  const tables = {
+    id: 41, label: "2026.1", status: "active",
+    classes: [{ class_code: "91580", description: "Roofing" }],
+    factors: [
+      { factor: "territory", kind: "exact", key: "TX", value: 1.1, label: "Texas" },
+      { factor: "ilf", kind: "exact", key: "1000000/2000000", value: 1, label: "$1M / $2M" },
+      { factor: "ilf", kind: "exact", key: "1000000/3000000", value: 1.08, label: "$1M / $3M" },
+    ],
+    parameters: [
+      { name: "schedule_mod_min", value: 0.75, label: "" }, { name: "schedule_mod_max", value: 1.25, label: "" },
+      { name: "experience_mod_min", value: 0.8, label: "" }, { name: "experience_mod_max", value: 1.5, label: "" },
+      { name: "sl_tax.TX", value: 0.0489, label: "" },
+    ],
+  };
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/rate-versions")) return Response.json([{ id: 41, label: "2026.1", status: "active" }]);
+    if (url.endsWith("/rate-versions/41")) return Response.json(tables);
+    return stub(input, init);
+  }) as typeof fetch;
+  return () => { globalThis.fetch = stub; };
+}
+
+test("a value the active rates can't rate is refused under its field, and the saved inputs and last premium stay (CR-242, CR-236)", options, async () => {
+  const sub = await ratedSubmission();
+  const saved = (await getWorksheet(sub.id))!;
+  assert.ok(saved.last_rating);
+  const trail = (await auditTrail("submission", sub.id)).length;
+  const credits = Object.fromEntries(["management", "safety", "subcontractor_controls"].flatMap((k) => [
+    [`schedule.${k}.pct`, "-10"], [`schedule.${k}.rationale`, "documented and verified on site"]]));
+  const restore = serveRateTables();
+  try {
+    for (const [over, field] of [
+      [{ states: "TX, CA" }, "states"],
+      [{ aggregate_limit: "1000000" }, "aggregate_limit"],
+      [{ experience_mod: "0.50" }, "experience_mod"],
+      [credits, "schedule.subcontractor_controls.pct"],
+    ] as [Record<string, string>, string][]) {
+      await assert.rejects(saveAndRate(sub, formOf(saved.rating_inputs, over), ACTOR),
+        (err: Error & { field?: string }) => err.name === "FieldError" && err.field === field && /rates 2026\.1/.test(err.message), field);
+    }
+    const after = (await getWorksheet(sub.id))!;
+    assert.deepEqual([after.rating_inputs, after.schedule, after.last_rating, after.rated_inputs_hash],
+      [saved.rating_inputs, saved.schedule, saved.last_rating, saved.rated_inputs_hash]);
+    assert.equal((await auditTrail("submission", sub.id)).length, trail, "nothing saved, so nothing audited");
+
+    await saveAndRate(sub, formOf(saved.rating_inputs, { aggregate_limit: "3000000" }), ACTOR);   // a pair the rates carry
+    assert.equal((await getWorksheet(sub.id))!.rating_inputs.aggregate_limit, 3_000_000);
+  } finally {
+    restore();
+  }
+});

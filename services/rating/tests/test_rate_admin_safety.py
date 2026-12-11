@@ -99,8 +99,8 @@ def test_a_value_with_more_decimals_than_its_column_is_refused(client):
     assert factor(client, vid, "FL") == 1.25 and update_rows(client, vid) == []
 
     res = client.post(f"/rate-versions/{vid}/edits", headers=AS_PAT, json={"reason": "cents", "edits": [
-        {"kind": "class", "class_code": "92215", "min_premium": 2500.555}]})
-    assert res.status_code == 422 and "min premium" in res.json()["detail"] and "at most 2 decimals" in res.json()["detail"]
+        {"kind": "class", "class_code": "92215", "base_rate": 6.55555}]})
+    assert res.status_code == 422 and "base rate" in res.json()["detail"] and "at most 4 decimals" in res.json()["detail"]
 
     res = save_territory(client, vid, FL=("1.12345", "1.2500"))
     assert res.status_code == 422 and "at most 4 decimals" in res.text and 'value="1.12345"' in res.text
@@ -295,3 +295,39 @@ def test_the_logs_refuse_a_truncate_and_keep_their_rows(client):
             finally:
                 conn.rollback()
             assert conn.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == before
+
+
+def parameter(client, version_id: int, name: str) -> float:
+    return next(p["value"] for p in client.get(f"/rate-versions/{version_id}").json()["parameters"] if p["name"] == name)
+
+
+def test_a_policy_fee_can_be_zero_but_nothing_can_be_negative(client):
+    """CR-218: the engine treats no fee as no fee, but every column refused zero."""
+    vid = new_draft(client)
+
+    def fee(value):
+        return client.post(f"/rate-versions/{vid}/edits", headers=AS_PAT, json={
+            "reason": "no fee", "edits": [{"kind": "parameter", "name": "policy_fee", "value": value}]})
+
+    assert fee(0).json() == {"changed": 1} and parameter(client, vid, "policy_fee") == 0
+    assert fee(-1).status_code == 422
+    assert edit(client, vid, key="FL", value=0).status_code == 422
+    page = client.get(f"/admin/versions/{vid}?section=parameters").text
+    assert re.search(r'name="parameter\|policy_fee\|value"[^>]*min="0"', page)
+    assert re.search(r'name="parameter\|schedule_mod_min\|value"[^>]*min="0.0001"', page)
+
+
+def test_fees_and_minimum_premiums_are_whole_dollars(client):
+    """CR-204: rating charges both in whole dollars, so 249.50 was charged as $250 while the audit said 249.50."""
+    vid = new_draft(client)
+
+    def post(*edits):
+        return client.post(f"/rate-versions/{vid}/edits", headers=AS_PAT, json={"reason": "cents", "edits": list(edits)})
+
+    res = post({"kind": "parameter", "name": "policy_fee", "value": "249.50"})
+    assert res.status_code == 422 and "whole dollars" in res.json()["detail"]
+    res = post({"kind": "class", "class_code": "92215", "min_premium": "2500.50"})
+    assert res.status_code == 422 and "whole dollars" in res.json()["detail"]
+    assert parameter(client, vid, "policy_fee") == 250 and update_rows(client, vid) == []
+    assert post({"kind": "parameter", "name": "policy_fee", "value": "300"},
+                {"kind": "class", "class_code": "92215", "min_premium": "2600.00"}).json() == {"changed": 2}

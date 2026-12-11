@@ -9,7 +9,9 @@
     <td><code>{{ a.entity or "" }}</code></td>
     <td>
       {% if a.before and a.after %}
-        {% for k, v in a.after.items() %}{% if a.after | length > 1 %}{{ k.replace("_", " ") }} {% endif %}{{ a.before[k] | audit_value(a, k) }} → <strong>{{ v | audit_value(a, k) }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}
+        {# CR-246: a discard row written before the fix names its label in `after` only; that is no change from blank #}
+        {% set keys = a.after.keys() | select("in", a.before) | list %}
+        {% for k in keys %}{% if keys | length > 1 %}{{ k.replace("_", " ") }} {% endif %}{{ a.before[k] | audit_value(a, k) }} → <strong>{{ a.after[k] | audit_value(a, k) }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}
       {% elif a.after %}
         {% for k, v in a.after.items() %}{{ k.replace("_", " ") }}: {{ v }}{% if not loop.last %}, {% endif %}{% endfor %}
       {% endif %}

@@ -7,7 +7,9 @@
   {{ version.notes }}
   {% if base_version %}· copied from <a href="/admin/versions/{{ base_version.id }}">{{ base_version.label }}</a>{% endif %}
   · created by {{ version.created_by }}
-  {% if not editable %}· <strong>read-only</strong>: copy it into a new draft to change rates{% endif %}
+  {# CR-259: a discarded draft isn't under Copy from, so the copy hint would point nowhere #}
+  {% if version.status == "discarded" %}· <strong>discarded</strong>: kept for the audit trail
+  {% elif not editable %}· <strong>read-only</strong>: copy it into a new draft to change rates{% endif %}
   {# UX-007: a draft's highlights and badges are against the active version, which is what activating would change #}
   {% if editable and compare %}· changes shown against <strong>active {{ compare.label }}</strong>{% endif %}
 </p>
@@ -42,11 +44,11 @@
           {% for c in r.cells %}
           <td class="num">
             {% if editable %}
-              {# UX-001: the browser refuses non-numbers and zero/negatives before the post; the server rule is "greater than zero" #}
+              {# UX-001: the browser refuses non-numbers and zero/negatives before the post; the server rule is "greater than zero" (a fee may be zero, CR-218) #}
               {# UX-040: each cell is named for its row and column #}
               <input class="num {% if c.changed %}changed{% endif %}" name="{{ c.field }}" value="{{ c.value | num(c.fmt) }}"
                      aria-label="{{ r.label }} {{ {'base_rate': 'rate per $1,000', 'min_premium': 'minimum premium', 'value': 'factor'}.get(c.column, c.column) }}"
-                     type="number" min="0.0001" step="any" inputmode="decimal" required>
+                     type="number" min="{{ c.min or '0.0001' }}" step="any" inputmode="decimal" required>
               {# CR-052: the save skips a cell left as it was, and refuses one changed from a value that has since moved #}
               <input type="hidden" name="{{ c.field }}|was" value="{{ c.was }}">
             {% else %}{{ c.value | num(c.fmt) }}{% endif %}
@@ -101,8 +103,10 @@
     </form>
     {# UX-066: a draft nobody will use can be set aside; it leaves the list and Copy from, and the audit keeps it. #}
     <h2>Discard</h2>
+    {# CR-238: the label goes in an attribute, which HTML escaping protects, never into a JavaScript string #}
     <form class="card row" method="post" action="/admin/versions/{{ version.id }}/discard"
-          onsubmit="return confirm('Discard draft {{ version.label }}? It leaves the list, and the audit keeps it.') && pending(this, 'Discarding…')">
+          onsubmit="return confirm(this.dataset.confirm) && pending(this, 'Discarding…')"
+          data-confirm="Discard draft {{ version.label }}? It leaves the list, and the audit keeps it.">
       <label style="flex:1">Reason <input name="reason" required placeholder="e.g. Superseded by the Q3 review"></label>
       {% if not signed_in %}<label>Your name <input name="actor" value="{{ actor }}" required size="14"></label>{% endif %}
       <button class="secondary">Discard draft</button>{# UX-091: not the primary action's look #}

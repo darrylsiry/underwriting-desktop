@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inputText } from "./renewal-compare.ts";
-import { FieldError, inputChanges, inputUnit, INPUT_DEFS, parseInputs, parseSchedule, worksheetChips, worksheetFingerprint, type RatingInputs } from "./worksheet.ts";
+import { checkRateable, FieldError, inputChanges, inputUnit, INPUT_DEFS, parseInputs, parseSchedule, rateTermsOf, worksheetChips, worksheetFingerprint, type RatingInputs } from "./worksheet.ts";
 
 const form = {
   class_code: "98677", gross_receipts: "$2,300,000", states: "TX, OK", home_state: "tx",
@@ -91,4 +91,57 @@ test("gross receipts past the rating service's cap land under the field (CR-150)
   assert.throws(() => parseInputs({ ...form, gross_receipts: "1e31" }), (err: unknown) =>
     err instanceof FieldError && err.field === "gross_receipts" && /\$10,000,000,000 or less/.test(err.message));
   assert.equal(parseInputs({ ...form, gross_receipts: "$10,000,000,000" }).gross_receipts, 10_000_000_000);
+});
+
+// The shape of GET /rate-versions/{id}, cut down to the seeded 2026.1 rows these tests use.
+const RATES = rateTermsOf({
+  label: "2026.1",
+  classes: [{ class_code: "98677" }, { class_code: "92215" }],
+  factors: [
+    { factor: "territory", key: "TX" }, { factor: "territory", key: "OK" }, { factor: "territory", key: "FL" },
+    { factor: "ilf", key: "500000/1000000" }, { factor: "ilf", key: "1000000/2000000" }, { factor: "ilf", key: "1000000/3000000" },
+    { factor: "deductible", key: "0" },
+  ],
+  parameters: [
+    { name: "schedule_mod_min", value: 0.75 }, { name: "schedule_mod_max", value: 1.25 },
+    { name: "experience_mod_min", value: 0.8 }, { name: "experience_mod_max", value: 1.5 },
+    { name: "policy_fee", value: 250 }, { name: "sl_tax.TX", value: 0.0489 }, { name: "sl_tax.FL", value: 0.05 },
+  ],
+});
+
+/** The FieldError checkRateable throws for `over`, as [field, message]; null when the rates carry it. */
+function refusal(over: Partial<Record<string, string>>, schedule: Record<string, string> = {}): [string, string] | null {
+  try {
+    checkRateable(parseInputs({ ...form, ...over }), parseSchedule(schedule), RATES);
+    return null;
+  } catch (err) {
+    if (!(err instanceof FieldError)) throw err;
+    return [err.field, err.message];
+  }
+}
+
+test("what the active rates can't rate is refused under its field, in the app's words (CR-242)", () => {
+  assert.equal(refusal({}), null);
+  assert.deepEqual(refusal({ states: "TX, CA, OR" }), ["states", "States of operation: rates 2026.1 don't cover CA or OR. They cover FL, OK and TX."]);
+  assert.deepEqual(refusal({ home_state: "ok" }), ["home_state", "Home state (SL tax): rates 2026.1 have no surplus lines tax rate for OK. They have one for FL and TX."]);
+  assert.deepEqual(refusal({ class_code: "91580" }), ["class_code", "Class code 91580 isn't on rates 2026.1. Pick a class from the list."]);
+  assert.deepEqual(refusal({ occurrence_limit: "750,000" }), ["occurrence_limit", "Each occurrence: rates 2026.1 carry $500,000 or $1,000,000."]);
+  assert.deepEqual(refusal({ aggregate_limit: "1,000,000" }),
+    ["aggregate_limit", "General aggregate: with $1,000,000 each occurrence, rates 2026.1 carry $2,000,000 or $3,000,000."]);
+  assert.equal(refusal({ occurrence_limit: "500,000", aggregate_limit: "1,000,000" }), null);
+});
+
+test("an experience mod or schedule total beyond the rates' range is refused under its field (CR-236)", () => {
+  assert.deepEqual(refusal({ experience_mod: "0.50" }), ["experience_mod", "Experience mod: rates 2026.1 allow 0.80 to 1.50."]);
+  assert.equal(refusal({ experience_mod: "1.50" }), null);
+  const credits = (pct: string) => Object.fromEntries(["management", "safety", "subcontractor_controls"].flatMap((k) => [
+    [`schedule.${k}.pct`, pct], [`schedule.${k}.rationale`, "documented and verified on site"]]));
+  assert.deepEqual(refusal({}, credits("-10")), ["schedule.subcontractor_controls.pct", "Schedule total -30%: rates 2026.1 allow -25% to +25%. Reduce a credit."]);
+  assert.deepEqual(refusal({}, credits("9")), ["schedule.subcontractor_controls.pct", "Schedule total +27%: rates 2026.1 allow -25% to +25%. Reduce a debit."]);
+  assert.equal(refusal({}, credits("-8")), null);
+});
+
+test("a table the rate version doesn't carry isn't checked: the rating decides, as before (CR-242)", () => {
+  const bare = rateTermsOf({ label: "x", classes: [], factors: [], parameters: [] });
+  assert.doesNotThrow(() => checkRateable(parseInputs({ ...form, states: "CA", experience_mod: "0.10" }), [], bare));
 });

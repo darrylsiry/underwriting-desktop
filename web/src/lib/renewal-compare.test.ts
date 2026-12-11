@@ -133,3 +133,13 @@ test("drift says what moved since the quote, in the words of the worksheet (CR-1
   assert.equal(changed.quoteCurrent, false);
   assert.deepEqual(changed.drift.map((d) => [d.label, d.from, d.to]), [["Deductible", "$1,000", "$2,500"]]);
 });
+
+test("a base rate change past the second decimal reaches the memo, and one rate written two ways doesn't (CR-208)", () => {
+  const lines = (rate: string) => [["Base premium", `Painting: $${rate} per $1,000 × $100,000 receipts`, null, 940]] as [string, string, number | null, number][];
+  const side = (r: Rating): Side => ({ inputs, schedule: [], rating: r, effective_date: "2025-11-01", expiration_date: "2026-11-01" });
+  const bridge = rating("2026.1", lines("9.40"), 940);
+  const moved = compareRenewal(side(bridge), side(rating("2026.2", lines("9.4049"), 940)), bridge).reasons.rates;
+  assert.ok(moved.some((r) => r.includes("from $9.40 to $9.4049 per $1,000")), moved.join());
+  const same = compareRenewal(side(bridge), side(rating("2026.2", lines("9.4000"), 940)), bridge).reasons.rates;
+  assert.ok(!same.some((r) => r.includes("base rate")), same.join());
+});

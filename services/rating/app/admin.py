@@ -153,7 +153,8 @@ def section_rows(rows: dict, section: str) -> list[dict]:
         return [
             {"key": r["name"].removeprefix("sl_tax."), "label": r["label"], "cells": [
                 {"field": f"parameter|{r['name']}|value", "column": "value", "value": r["value"],
-                 "fmt": value_kind("parameter", (r["name"],), "value")}
+                 "fmt": value_kind("parameter", (r["name"],), "value"),
+                 "min": "0" if r["name"].endswith("_fee") else None}   # CR-218: no fee is a fee of zero
             ]}
             for r in rows["parameters"] if r["name"].startswith("sl_tax.") == (section == "sl_tax")
         ]

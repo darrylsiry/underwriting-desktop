@@ -182,3 +182,15 @@ def test_gross_receipts_past_the_cap_are_a_refused_input_not_a_fault(client):
     res = client.post("/rate", json=ELECTRICAL | {"gross_receipts": 1e31}, headers=AS_TEST)
     assert res.status_code == 422
     assert client.post("/rate", json=ELECTRICAL | {"gross_receipts": 10_000_000_000}, headers=AS_TEST).status_code == 200
+
+
+def test_health_reads_the_active_label_without_loading_the_tables(client, monkeypatch):
+    """CR-230: /health loaded every rate table (five queries) to report one label, every 3 s from compose."""
+    from app import repository
+
+    def refuse(*_a, **_k):
+        raise AssertionError("/health must not load the rate tables")
+    monkeypatch.setattr(repository, "load_tables", refuse)
+    active = next(v["label"] for v in client.get("/rate-versions").json() if v["status"] == "active")
+    res = client.get("/health")
+    assert res.status_code == 200 and res.json()["active_rate_version"] == active

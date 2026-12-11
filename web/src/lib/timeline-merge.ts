@@ -60,11 +60,15 @@ export function fromDesktop(r: DesktopRow): TimelineEvent {
 
 export function fromRateAdmin(r: RateAdminRow): TimelineEvent {
   const what = r.entity ? ` ${r.entity}` : "";
+  // CR-246: a discard row written before the fix names its label in `after` only, which read as a change from blank.
+  const before = r.before && typeof r.before === "object" ? r.before : null;
+  const after = r.action === "discard" && before && r.after && typeof r.after === "object"
+    ? Object.fromEntries(Object.entries(r.after).filter(([k]) => k in before)) : r.after;
   return {
     key: `a-${r.id}`, at: iso(r.created_at), source: "rate_admin", actor: r.actor, action: `rate_table.${r.action}`,
     entityType: "rate_version", entityId: String(r.version_id), entityLabel: r.version_label,
     summary: `Rates ${r.version_label}: ${r.action.replaceAll("_", " ")}${what}${r.reason ? ` (${r.reason})` : ""}`,
-    before: r.before, after: r.after, correlationId: null,
+    before: r.before, after, correlationId: null,
   };
 }
 

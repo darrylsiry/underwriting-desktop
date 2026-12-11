@@ -2,6 +2,7 @@ from decimal import Decimal as D
 
 import pytest
 
+from app import engine
 from app.engine import FactorTable, RateTables, RatingError, RatingInput, rate
 
 
@@ -92,3 +93,40 @@ def test_missing_mod_bounds_is_a_rating_error(tables):
     del tables.parameters["experience_mod_max"]
     with pytest.raises(RatingError, match="no experience mod bounds"):
         rate(tables, make())
+
+
+def test_experience_mod_applies_and_is_bounded(tables):
+    """CR-235: no test applied a mod, or checked one out of bounds is refused."""
+    r = rate(tables, make(experience_mod=D("0.90")))
+    assert r.premium == D("6435")   # 7,150 × 0.90
+    assert next(line for line in r.worksheet if line.step == "Experience mod").factor == D("0.90")
+    with pytest.raises(RatingError, match="Experience mod"):
+        rate(tables, make(experience_mod=D("0.50")))
+
+
+def test_money_rounds_half_up():
+    """CR-235: half-even would pass every other test."""
+    assert engine._money(D("0.5")) == 1 and engine._money(D("2.5")) == 3 and engine._money(D("7149.5")) == 7150
+
+
+def test_base_rate_is_shown_with_every_decimal_it_has(tables):
+    """CR-208: a rate of 9.4049 read $9.40, so the renewal memo missed an edit in the third or fourth decimal."""
+    tables.classes["92215"]["base_rate"] = D("9.4049")
+    assert "$9.4049 per $1,000" in rate(tables, make()).worksheet[0].detail
+    tables.classes["92215"]["base_rate"] = D("6.5000")   # as the numeric(10,4) column returns it
+    assert "$6.50 per $1,000" in rate(tables, make()).worksheet[0].detail
+
+
+def test_a_deductible_below_the_first_credit_is_not_called_no_deductible(tables):
+    """CR-255: the lowest band is labelled for no deductible, and $1-$999 falls in it."""
+    tables.factors["deductible"] = FactorTable("band", {
+        "0": (D("1.00"), "No deductible"), "1000": (D("0.98"), "$1,000+"), "2500": (D("0.96"), "$2,500+")})
+
+    def line(r):
+        return next(w for w in r.worksheet if w.step == "Deductible")
+
+    small = line(rate(tables, make(deductible=D("500"))))
+    assert small.detail == "Under $1,000" and small.factor == D("1.00")
+    assert line(rate(tables, make(deductible=D("0")))).detail == "No deductible"
+    assert line(rate(tables, make(deductible=D("1000")))).detail == "$1,000+"
+    assert line(rate(tables, make(deductible=D("2000")))).detail == "$1,000+"

@@ -166,6 +166,84 @@ export function parseSchedule(form: Record<string, string>): ScheduleItem[] {
 export const scheduleTotal = (items: ScheduleItem[]) => items.reduce((sum, i) => sum + i.pct, 0);
 export const scheduleMod = (items: ScheduleItem[]) => Math.round((1 + scheduleTotal(items) / 100) * 100) / 100;
 
+/** What a rate version can rate (CR-236, CR-242), read from the rating service's own tables, so nothing here copies them. */
+export type RateTerms = {
+  version: string;
+  classes: Set<string>;
+  states: string[];                       // territory factor keys
+  taxStates: string[];                    // home states with a surplus lines tax rate
+  limits: [number, number][];             // occurrence / aggregate pairs with an ILF
+  experienceMod: [number, number] | null;
+  scheduleMod: [number, number] | null;
+};
+
+/** RateTerms from the rating service's GET /rate-versions/{id}. */
+export function rateTermsOf(v: {
+  label: string; classes: { class_code: string }[]; factors: { factor: string; key: string }[]; parameters: { name: string; value: number }[];
+}): RateTerms {
+  const keys = (factor: string) => v.factors.filter((f) => f.factor === factor).map((f) => f.key).sort();
+  const param = (name: string) => v.parameters.find((p) => p.name === name)?.value;
+  const range = (lo: string, hi: string): [number, number] | null => {
+    const [a, b] = [param(lo), param(hi)];
+    return a == null || b == null ? null : [a, b];
+  };
+  return {
+    version: v.label,
+    classes: new Set(v.classes.map((c) => String(c.class_code))),
+    states: keys("territory"),
+    taxStates: v.parameters.filter((p) => p.name.startsWith("sl_tax.")).map((p) => p.name.slice("sl_tax.".length)).sort(),
+    limits: keys("ilf").map((k) => k.split("/").map(Number) as [number, number]).sort((x, y) => x[0] - y[0] || x[1] - y[1]),
+    experienceMod: range("experience_mod_min", "experience_mod_max"),
+    scheduleMod: range("schedule_mod_min", "schedule_mod_max"),
+  };
+}
+
+const listed = (items: string[], last: "and" | "or") => items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} ${last} ${items[items.length - 1]}`;
+const dollars = (n: number) => `$${n.toLocaleString("en-US")}`;
+const signedPct = (n: number) => `${n > 0 ? "+" : ""}${n}%`;
+
+/**
+ * Refuse, under its field, a value the active rate version can't rate (CR-242) or a mod outside its range (CR-236).
+ * Checked before the save: the rating service would refuse it only after the inputs were written, in the engine's
+ * words, and the last premium would go. A table the version doesn't carry isn't checked; the rating decides.
+ */
+export function checkRateable(inputs: RatingInputs, schedule: ScheduleItem[], terms: RateTerms): void {
+  const on = `rates ${terms.version}`;
+  if (terms.classes.size && !terms.classes.has(inputs.class_code)) {
+    throw new FieldError(`Class code ${inputs.class_code} isn't on ${on}. Pick a class from the list.`, "class_code");
+  }
+  const states = inputs.states.filter((s) => !terms.states.includes(s));
+  if (terms.states.length && states.length) {
+    throw new FieldError(`States of operation: ${on} don't cover ${listed(states, "or")}. They cover ${listed(terms.states, "and")}.`, "states");
+  }
+  if (terms.taxStates.length && !terms.taxStates.includes(inputs.home_state)) {
+    throw new FieldError(`Home state (SL tax): ${on} have no surplus lines tax rate for ${inputs.home_state}. They have one for ${listed(terms.taxStates, "and")}.`, "home_state");
+  }
+  if (terms.limits.length && !terms.limits.some(([o, a]) => o === inputs.occurrence_limit && a === inputs.aggregate_limit)) {
+    const aggregates = terms.limits.filter(([o]) => o === inputs.occurrence_limit).map(([, a]) => dollars(a));
+    if (!aggregates.length) {
+      throw new FieldError(`Each occurrence: ${on} carry ${listed([...new Set(terms.limits.map(([o]) => dollars(o)))], "or")}.`, "occurrence_limit");
+    }
+    throw new FieldError(`General aggregate: with ${dollars(inputs.occurrence_limit)} each occurrence, ${on} carry ${listed(aggregates, "or")}.`, "aggregate_limit");
+  }
+  if (terms.experienceMod) {
+    const [lo, hi] = terms.experienceMod;
+    if (inputs.experience_mod < lo || inputs.experience_mod > hi) {
+      throw new FieldError(`Experience mod: ${on} allow ${lo.toFixed(2)} to ${hi.toFixed(2)}.`, "experience_mod");
+    }
+  }
+  if (terms.scheduleMod) {
+    const [lo, hi] = terms.scheduleMod;
+    const [mod, total] = [scheduleMod(schedule), scheduleTotal(schedule)];
+    if (total !== 0 && (mod < lo || mod > hi)) {
+      // Under the last category pushing that way: on a form filled top to bottom, likely the one just typed.
+      const last = schedule.filter((i) => Math.sign(i.pct) === Math.sign(total)).at(-1)!;
+      throw new FieldError(`Schedule total ${signedPct(total)}: ${on} allow ${signedPct(Math.round((lo - 1) * 100))} to ${signedPct(Math.round((hi - 1) * 100))}. Reduce a ${total < 0 ? "credit" : "debit"}.`,
+        `schedule.${last.category}.pct`);
+    }
+  }
+}
+
 /** Schedule in a fixed key order, for comparing a stored (jsonb, keys reordered) schedule with a parsed one. */
 export function scheduleKey(schedule: ScheduleItem[]): string {
   return JSON.stringify(schedule.map((s) => [s.category, s.pct, s.rationale]));

@@ -47,6 +47,8 @@ def test_label_characters_are_constrained(client, label):
 def test_activate_confirmation_does_not_inline_the_label(client, draft):
     page = client.get(f"/admin/versions/{draft['id']}").text
     assert "confirm(this.dataset.confirm)" in page and "confirm('Activate" not in page
+    # CR-238: Discard too: an attribute, escaped as HTML, never a JavaScript string.
+    assert "confirm('Discard" not in page and 'data-confirm="Discard draft 2026.2? It leaves the list' in page
 
 
 def test_cross_site_form_posts_are_refused(client, draft):
@@ -264,6 +266,26 @@ def test_a_draft_can_be_discarded_and_leaves_the_lists(client):
 
     again = client.post(f"/admin/versions/{vid}/discard", data={"reason": "Twice", "actor": "pat"}, follow_redirects=False)
     assert "error=" in again.headers["location"]
+
+    # CR-246: the discard row changes the status only; its label isn't a change from blank.
+    row = next(a for a in client.get("/rate-table-audit", params={"version_id": vid}).json() if a["action"] == "discard")
+    assert row["before"].keys() == row["after"].keys() == {"status"}
+    assert "label  →" not in page and " → <strong>2026.8</strong>" not in page
+    # CR-259: its page still opens from the audit, says what it is, and doesn't offer a copy it can't make.
+    discarded = client.get(f"/admin/versions/{vid}")
+    assert discarded.status_code == 200 and "copy it into a new draft" not in discarded.text
+    assert "<strong>discarded</strong>: kept for the audit trail" in discarded.text and ".badge.discarded" in page
+
+    # CR-246: a row written before the fix (label in `after` only) reads as the status change alone.
+    from psycopg.types.json import Jsonb
+
+    from app import db
+    with db.pool.connection() as conn:
+        conn.execute("INSERT INTO rate_table_audit (version_id, actor, action, before, after, reason)"
+                     " VALUES (%s, 'pat', 'discard', %s, %s, 'old row')",
+                     (vid, Jsonb({"status": "draft"}), Jsonb({"status": "discarded", "label": label})))
+    page = client.get(f"/admin/versions/{vid}").text
+    assert "label  →" not in page and page.count("draft → <strong>discarded</strong>") == 2
 
 
 def test_activate_is_disabled_when_a_draft_changes_nothing(client):

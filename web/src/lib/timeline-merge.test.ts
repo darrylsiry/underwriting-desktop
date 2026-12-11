@@ -146,3 +146,12 @@ test("a back-dated row shows when it was really written; a live row or an older 
   assert.equal(recordedApart("2026-03-30T18:13:00Z", "2026-03-30T18:14:01Z"), "2026-03-30T18:14:01.000Z");
   assert.equal(recordedApart("2026-03-30T18:13:00Z", null), undefined);
 });
+
+test("a discard row written before CR-246 reads as the status change alone", () => {
+  const discard = fromRateAdmin({ id: 9, created_at: "2026-12-01T15:00:00Z", actor: "pat", action: "discard", entity: null, version_id: 3,
+    version_label: "2026.8", before: { status: "draft" }, after: { status: "discarded", label: "2026.8" }, reason: "Superseded" });
+  assert.deepEqual(changes(discard.before, discard.after), [{ field: "status", before: "draft", after: "discarded" }]);
+  const created = fromRateAdmin({ id: 8, created_at: "2026-12-01T14:00:00Z", actor: "pat", action: "create_draft", entity: null, version_id: 3,
+    version_label: "2026.8", before: null, after: { label: "2026.8", based_on: "2026.1" }, reason: "" });
+  assert.deepEqual(changes(created.before, created.after).map((c) => c.field), ["label", "based_on"]);
+});

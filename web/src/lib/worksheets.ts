@@ -8,8 +8,8 @@ import { RATING_TIMEOUT_MS, RatingServiceError, rateOn, rateVersionId } from "./
 import { RATING_SERVICE_URL } from "./services";
 import type { SubmissionRow } from "./submissions";
 import {
-  INPUT_DEFS, StaleWorksheetError, inputsFromSubmission, inputsHash, parseInputs, parseSchedule, scheduleKey, scheduleMod, scheduleTotal, worksheetFingerprint,
-  type Clearance, type RatingInputs, type ScheduleItem,
+  INPUT_DEFS, StaleWorksheetError, checkRateable, inputsFromSubmission, inputsHash, parseInputs, parseSchedule, rateTermsOf, scheduleKey, scheduleMod, scheduleTotal, worksheetFingerprint,
+  type Clearance, type RateTerms, type RatingInputs, type ScheduleItem,
 } from "./worksheet";
 
 export type Rating = {
@@ -101,7 +101,10 @@ export async function activeRateVersion(timeoutMs = RATING_TIMEOUT_MS): Promise<
  */
 export const recentRateVersion = memoFor(30_000, () => activeRateVersion(3_000));
 
-/** Class code -> name, for the pages that show a code (UX-077). Remembered for five minutes; empty if the service can't say. */
+/**
+ * Class code -> name, for the pages that show a code (UX-077). Remembered for five minutes; empty if the service can't say,
+ * and an empty answer isn't remembered, so names come back as soon as the service does (CR-194).
+ */
 export const rateableClasses = memoFor(300_000, async (): Promise<Map<string, string>> => {
   try {
     const res = await fetch(`${RATING_SERVICE_URL}/classes`, { cache: "no-store", signal: AbortSignal.timeout(3_000) });
@@ -110,7 +113,32 @@ export const rateableClasses = memoFor(300_000, async (): Promise<Map<string, st
   } catch {
     return new Map();
   }
-});
+}, { keep: (classes) => classes.size > 0 });
+
+/** Each rate version's terms, by id, for five minutes: a version is frozen once out of draft, so this is only a guard against a reseeded table. */
+const termsByVersion = new Map<number, { at: number; terms: RateTerms }>();
+
+/**
+ * What the active rate version can rate (CR-236, CR-242), or null if the rating service can't say, and then the
+ * rating itself is the check, as before. Which version is active is asked every time; its tables, once per version.
+ */
+export async function activeRateTerms(): Promise<RateTerms | null> {
+  try {
+    const get = (path: string) => fetch(`${RATING_SERVICE_URL}${path}`, { cache: "no-store", signal: AbortSignal.timeout(3_000) });
+    const res = await get("/rate-versions");
+    const active = res.ok ? (await res.json() as { id: number; status: string }[]).find((v) => v.status === "active") : undefined;
+    if (!active) return null;
+    const held = termsByVersion.get(active.id);
+    if (held && Date.now() - held.at < 300_000) return held.terms;
+    const tables = await get(`/rate-versions/${active.id}`);
+    if (!tables.ok) return null;
+    const terms = rateTermsOf(await tables.json());
+    termsByVersion.set(active.id, { at: Date.now(), terms });
+    return terms;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Ready to quote: a rating of the current inputs on the currently active rate version, and every
@@ -147,6 +175,9 @@ export async function saveAndRate(sub: SubmissionRow, form: Record<string, strin
   await openWorksheet(sub, actor, at);
   const inputs = parseInputs(form);
   const schedule = parseSchedule(form);
+  // CR-242, CR-236: refused here, under its field, so the saved inputs and the last premium stay as they were.
+  const terms = await activeRateTerms();
+  if (terms) checkRateable(inputs, schedule, terms);
   const correlationId = crypto.randomUUID();
 
   await inTransaction(async (client) => {

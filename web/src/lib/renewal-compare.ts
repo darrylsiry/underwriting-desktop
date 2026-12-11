@@ -171,6 +171,8 @@ export function quoteDrift(
 }
 
 const RATE_PER_1000 = /\$([\d.]+) per \$1,000/;
+/** CR-208: two decimals, or every one the rate has ("9.40", "9.4049"), as the rating worksheet prints it. */
+const rateText = (r: string) => Number(r).toFixed(Math.max(2, (r.split(".")[1] ?? "").replace(/0+$/, "").length));
 const CLASS_MINIMUM = "Minimum premium";
 
 /** A class minimum moves the premium with no factor to show for it (CR-170). */
@@ -202,7 +204,8 @@ function rateReasons(bridge: Rating | null, renewing: Rating): string[] {
     if (!b) continue;
     if (l.step === "Base premium") {
       const r0 = b.detail.match(RATE_PER_1000)?.[1], r1 = l.detail.match(RATE_PER_1000)?.[1];
-      if (r0 && r1 && r0 !== r1) out.push(`The base rate for your class changed from $${Number(r0).toFixed(2)} to $${Number(r1).toFixed(2)} per $1,000 of receipts under rate revision ${to}.`);
+      // CR-208: compared as numbers ("9.40" is "9.4000"), and said with every decimal the rate has.
+      if (r0 && r1 && Number(r0) !== Number(r1)) out.push(`The base rate for your class changed from $${rateText(r0)} to $${rateText(r1)} per $1,000 of receipts under rate revision ${to}.`);
       continue;
     }
     if (l.factor !== null && b.factor !== null && Number(l.factor) !== Number(b.factor) && b.detail === l.detail) {
