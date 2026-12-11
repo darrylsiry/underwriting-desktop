@@ -2,6 +2,23 @@ import { customerDb, policyDb } from "./db";
 import { isUuid } from "./text.ts";
 
 export type InsuredRow = { id: string; name: string; fein: string; state: string; created_at: Date };
+
+/**
+ * The customer record for a company with no FEIN to match on: a renewal of a prior-system policy, or an intake whose FEIN
+ * box says "Applied for" (CR-206). Names aren't unique between companies, so only an insured with the same name and state
+ * and no FEIN of its own is the same one (CR-111). The lock, held until the caller's transaction ends, stops two both creating it.
+ */
+export async function insuredWithoutFein(
+  name: string, state: string, client: { query: typeof customerDb.query }, at: Date | null = null,
+): Promise<{ id: string; created: boolean }> {
+  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`insured:${name}:${state}`]);
+  const found = (await client.query<{ id: string }>(
+    "SELECT id FROM insureds WHERE name = $1 AND state = $2 AND fein = '' ORDER BY created_at LIMIT 1", [name, state])).rows[0];
+  if (found) return { id: found.id, created: false };
+  const made = (await client.query<{ id: string }>(
+    "INSERT INTO insureds (name, fein, state, created_at) VALUES ($1, '', $2, coalesce($3, now())) RETURNING id", [name, state, at])).rows[0];
+  return { id: made.id, created: true };
+}
 export type InsuredSummary = InsuredRow & { submissions: number; policies: number; written: number; open_subjectivities: number };
 
 /** Customers with their book: submission count (customer DB) and policies and written premium (policy DB). */

@@ -112,6 +112,8 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
     const renewedFrom = file?.kind === "renewal" ? file.renewal_of : null;
     const blockers = bindBlockers(q, today);
     if (blockers.length) throw new Error(blockers.join("; "));
+    // The file's insured, not the quote's: a corrected FEIN can have moved the file to another customer (CR-183).
+    const insuredId = file?.insured_id ?? q.insured_id;
 
     const seq = Number((await client.query<{ n: string }>("SELECT nextval('policy_number_seq') AS n")).rows[0].n);
     const numbers = policyNumbers(seq, Number(q.effective_date.slice(0, 4)));
@@ -133,13 +135,13 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
          effective_date, expiration_date, premium, policy_fee, surplus_lines_tax, total, subjectivities,
          binder_pdf, policy_pdf, bound_by, bound_at, renewed_from)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING id`,
-      // The file's insured, not the quote's: a corrected FEIN can have moved the file to another customer (CR-183).
-      [numbers.policy, numbers.binder, q.id, q.submission_id, file?.insured_id ?? q.insured_id, q.insured_name, q.effective_date,
+      [numbers.policy, numbers.binder, q.id, q.submission_id, insuredId, q.insured_name, q.effective_date,
        q.expiration_date, q.premium, q.policy_fee, q.surplus_lines_tax, q.total, JSON.stringify(subjectivities),
        Buffer.from(binderPdf), Buffer.from(policyPdf), actor, boundAt,
        renewedFrom ? { source: renewedFrom.source, policy_id: renewedFrom.policy_id, policy_number: renewedFrom.policy_number } : null],
     )).rows[0].id;
-    await client.query("UPDATE quotes SET status = 'bound' WHERE id = $1", [q.id]);
+    // CR-240: the bound quote is on the file's customer too, should the move after a FEIN correction have failed.
+    await client.query("UPDATE quotes SET status = 'bound', insured_id = $2 WHERE id = $1", [q.id, insuredId]);
     let renewalWas: string | undefined;
     if (renewedFrom) {  // the expiring policy is now renewed
       const table = renewedFrom.source === "book" ? "book_policies" : "policies";
@@ -156,6 +158,11 @@ export async function bindQuote(quoteId: string, received: Set<number>, actor: s
     const open = doc.subjectivities.filter((s) => s.status === "open");
     // In the transaction, so a policy and its journal can't exist without their trail (CR-034).
     await audit([
+      ...(insuredId !== q.insured_id ? [{
+        actor, action: "quote.insured_changed", entityType: "quote" as const, entityId: q.id,
+        summary: `${q.quote_number} v${q.version}: moved to ${q.submission_ref}'s insured as it was bound`,
+        before: { insured_id: q.insured_id }, after: { insured_id: insuredId }, correlationId, occurredAt: at ?? undefined,
+      }] : []),
       {
         actor, action: "quote.bound", entityType: "quote", entityId: q.id,
         summary: `${q.quote_number} v${q.version} bound as ${doc.policyNumber}`, before: { status: "issued" }, after: { status: "bound" },

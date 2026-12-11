@@ -4,11 +4,12 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { audit } from "./audit";
 import { customerDb, policyDb } from "./db";
+import { insuredWithoutFein } from "./insureds";
 import type { ExpiringPolicy } from "./renewal-compare";
 import { INGESTION_SERVICE_URL } from "./services";
 import { ServiceError, describeServiceError, errorDetailOf } from "./service-errors";
 import {
-  FIELD_DEFS, fieldValueText, fromInput, getPath, isEmpty, lossesFromForm, missingForRating, normalizeFein, sameValue, setPath, wrongStatus,
+  FIELD_DEFS, feinKey, fieldValueText, fromInput, getPath, isEmpty, lossesFromForm, missingForRating, sameValue, setPath, wrongStatus,
   type Confirmations, type Extraction, type SubmissionData, type Value, fieldLabel } from "./submission";
 import { INPUT_DEFS, inputsFromSubmission, type RatingInputs } from "./worksheet.ts";
 
@@ -299,7 +300,8 @@ export async function acceptSubmission(id: string, actor: string, at: Date | nul
     const a = sub.data.applicant;
     const name = String(a.name ?? "").trim();
     if (!name) throw new Error("Fill in the named insured before accepting");
-    const fein = normalizeFein(String(a.fein ?? ""));
+    // CR-206: only a real FEIN matches a customer. "Applied for" or "N/A" is no FEIN; the broker's text stays on the file.
+    const fein = feinKey(a.fein);
     const state = String(a.state ?? "");
 
     // Accepted before and reopened: keep its insured and correct it, unless the FEIN now names another company (CR-183).
@@ -324,20 +326,29 @@ export async function acceptSubmission(id: string, actor: string, at: Date | nul
         await client.query("UPDATE insureds SET name = $2, fein = $3, state = $4 WHERE id = $1", [insuredId, after.name, after.fein, after.state]);
         corrected = { before, after };
       }
-    } else {
+    } else if (fein) {
       // One statement, so two accepts of one FEIN can't both insert: the loser waits, inserts nothing, and finds the winner's row (CR-036).
-      // A blank FEIN isn't covered by the unique index, so it always makes a new insured.
       made = (await client.query<{ id: string }>(
         `INSERT INTO insureds (name, fein, state, created_at) VALUES ($1, $2, $3, coalesce($4, now()))
          ON CONFLICT (fein) WHERE fein <> '' DO NOTHING RETURNING id`, [name, fein, state, at],
       )).rows[0];
       insuredId = made?.id ?? (await client.query<{ id: string }>("SELECT id FROM insureds WHERE fein = $1", [fein])).rows[0].id;
+    } else {
+      // No FEIN to match on: the same name in the same state is the same customer, as for a renewal (CR-111, CR-206).
+      const found = await insuredWithoutFein(name, state, client, at);
+      insuredId = found.id;
+      if (found.created) made = { id: found.id };
     }
     await client.query(
       `UPDATE submissions SET status = 'accepted', insured_id = $2, reviewed_by = $3, reviewed_at = coalesce($4, now())
        WHERE id = $1 AND status = 'needs_review'`,
       [id, insuredId, actor, at],
     );
+    // CR-239: the customer the file moved from, when this was its only file, goes: an empty customer would hold the wrong
+    // FEIN against the company that really has it. Its row lock is held, and a bound file can't be reopened, so it has no policy.
+    const left = current && current.id !== insuredId
+      && !(await client.query("SELECT 1 FROM submissions WHERE insured_id = $1 LIMIT 1", [current.id])).rowCount ? current : null;
+    if (left) await client.query("DELETE FROM insureds WHERE id = $1", [left.id]);
 
     // Under the lock and before COMMIT, so a failure leaves no unaudited acceptance (CR-144).
     const correlationId = crypto.randomUUID();
@@ -351,6 +362,11 @@ export async function acceptSubmission(id: string, actor: string, at: Date | nul
         actor, action: "insured.corrected", entityType: "insured" as const, entityId: insuredId,
         summary: `Insured ${name} corrected from ${sub.reference}`, before: corrected.before, after: corrected.after, correlationId,
       }] : []),
+      ...(left ? [{
+        actor, action: "insured.removed", entityType: "insured" as const, entityId: left.id,
+        summary: `Insured ${left.name} removed: ${sub.reference}, its only file, moved to the insured with FEIN ${fein}`,
+        before: { name: left.name, fein: left.fein, state: left.state }, after: { moved_to: insuredId }, correlationId,
+      }] : []),
       {
         actor, action: "submission.accepted", entityType: "submission", entityId: id,
         summary: `${sub.reference} intake accepted (${plural(sub.corrected_fields.length, "field")} corrected)`,
@@ -359,7 +375,12 @@ export async function acceptSubmission(id: string, actor: string, at: Date | nul
     );
     return sub.insured_id && sub.insured_id !== insuredId ? { reference: sub.reference, from: sub.insured_id, to: insuredId, fein } : null;
   });
-  if (moved) await quotesFollowFile(id, moved, actor);
+  // CR-240: the accept has committed, so a failure here is logged, not reported as a failed accept (a retry would be refused
+  // as already accepted). The move is repeated by the next quote issued on the file, and a bind takes the file's insured.
+  if (moved) {
+    await quotesFollowFile(id, moved, actor)
+      .catch((err) => console.error(`[accept] ${moved.reference}: quotes not moved to insured ${moved.to}; the next quote issued moves them:`, err));
+  }
 }
 
 /**
@@ -370,14 +391,8 @@ async function quotesFollowFile(submissionId: string, moved: { reference: string
   const client = await policyDb.connect();
   try {
     await client.query("BEGIN");
-    const { rows } = await client.query<{ id: string; quote_number: string; version: number }>(
-      "UPDATE quotes SET insured_id = $2 WHERE submission_id = $1 AND status <> 'bound' AND insured_id IS DISTINCT FROM $2 RETURNING id, quote_number, version",
-      [submissionId, moved.to]);
-    await audit(rows.map((q) => ({
-      actor, action: "quote.insured_changed", entityType: "quote" as const, entityId: q.id,
-      summary: `${q.quote_number} v${q.version}: moved with ${moved.reference} to the insured with FEIN ${moved.fein}`,
-      before: { insured_id: moved.from }, after: { insured_id: moved.to },
-    })), client);
+    await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [submissionId]);   // the file's lock first, as everywhere (CR-220)
+    await quotesToInsured(client, submissionId, moved.to, actor, `moved with ${moved.reference} to the insured with FEIN ${moved.fein}`);
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
@@ -385,4 +400,19 @@ async function quotesFollowFile(submissionId: string, moved: { reference: string
   } finally {
     client.release();
   }
+}
+
+/**
+ * Point a file's unbound quotes at its insured, in the caller's policy transaction (holding the file's lock), with an audit
+ * row for each one moved. Repeatable: issueQuote runs it too, so a move that failed after an accept is made then (CR-240).
+ */
+export async function quotesToInsured(client: PoolClient, submissionId: string, insuredId: string, actor: string, why: string, occurredAt?: Date): Promise<void> {
+  const { rows } = await client.query<{ id: string; quote_number: string; version: number; was: string | null }>(
+    `WITH was AS (SELECT id, insured_id FROM quotes WHERE submission_id = $1 AND status <> 'bound' AND insured_id IS DISTINCT FROM $2 FOR UPDATE)
+     UPDATE quotes q SET insured_id = $2 FROM was WHERE q.id = was.id RETURNING q.id, q.quote_number, q.version, was.insured_id AS was`,
+    [submissionId, insuredId]);
+  await audit(rows.map((q) => ({
+    actor, action: "quote.insured_changed", entityType: "quote" as const, entityId: q.id,
+    summary: `${q.quote_number} v${q.version}: ${why}`, before: { insured_id: q.was }, after: { insured_id: insuredId }, occurredAt,
+  })), client);
 }

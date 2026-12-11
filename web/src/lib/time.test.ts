@@ -25,6 +25,15 @@ test("whenDate renders Dec 1, 2026 for an ISO date string", () => {
   assert.equal(whenDate("2026-12-01"), "Dec 1, 2026");
 });
 
+// CR-193: a decline or a receipt at 8:30 PM in New York is stored as the next day in UTC; it shows the app's date.
+test("whenDate shows a timestamp on the app's date (todayIso), not its UTC date", () => {
+  assert.equal(whenDate("2026-11-03T01:30:00.000Z"), "Nov 2, 2026");
+  assert.equal(whenDate(new Date("2026-11-03T01:30:00.000Z")), "Nov 2, 2026");
+  assert.equal(whenDate("2027-01-01T04:30:00Z"), "Dec 31, 2026");
+  assert.equal(whenDate("2026-11-03T15:00:00.000Z"), "Nov 3, 2026");
+  assert.equal(whenDate("2026-11-03"), "Nov 3, 2026", "a date is already a date");
+});
+
 // CR-035: an evening bind on Dec 31 Eastern is still Dec 31 (and 2026), though UTC has moved on to next year.
 test("todayIso is the books' date, not the UTC date", () => {
   const evening = new Date("2027-01-01T04:30:00Z");   // 23:30 on Dec 31 in New York

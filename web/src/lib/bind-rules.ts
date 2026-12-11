@@ -32,6 +32,13 @@ export function subjectivityStatus(subjectivities: string[], received: Set<numbe
     : { text, status: "open", due_date: due.toISOString().slice(0, 10) });
 }
 
+/** The question before a bind (UX-039): what it does, and what stays open. A quote can carry no subjectivities at all (CR-248). */
+export function bindConfirmText(label: string, subjectivities: number, open: number): string {
+  const items = !subjectivities ? "This quote has no subjectivities."
+    : open ? `${open} subjectivit${open === 1 ? "y stays" : "ies stay"} open, due in ${SUBJECTIVITY_DUE_DAYS} days.` : "All subjectivities received.";
+  return `${label}?\n${items}\nThis issues policy and binder numbers and books the premium to the GL.`;
+}
+
 /** "GL-26-00001" and "BND-26-00001" share the sequence number, so a binder points to its policy. */
 export function policyNumbers(seq: number, year: number): { policy: string; binder: string } {
   const suffix = `${String(year).slice(-2)}-${String(seq).padStart(5, "0")}`;

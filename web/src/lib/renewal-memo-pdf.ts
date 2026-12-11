@@ -1,6 +1,7 @@
-import { ACCENT, MUTED, PAGE, RULE, createDocument, masthead, money, parties, surplusLinesNotice, usDate, type Writer } from "./pdf-writer";
-import { changeSummary, coverageGapNote, signed, type Comparison } from "./renewal-compare";
-import { todayIso } from "./time";
+// .ts so node:test can load this module (CR-247)
+import { ACCENT, MUTED, PAGE, RULE, createDocument, masthead, money, parties, surplusLinesNotice, usDate, type Writer } from "./pdf-writer.ts";
+import { changeSummary, coverageGapNote, signed, type Comparison } from "./renewal-compare.ts";
+import { todayIso } from "./time.ts";
 
 export type RenewalMemo = {
   quoteNumber: string;
@@ -23,6 +24,11 @@ export type RenewalMemo = {
 };
 
 const RIGHT = PAGE.w - PAGE.margin;
+
+/** The memo's next step. "By" the valid-until date, as the quote it encloses says and the bind rule allows (CR-247). */
+export const nextStepsText = (m: Pick<RenewalMemo, "quoteNumber" | "validUntil" | "subjectivities">) =>
+  `Please review the enclosed quotation ${m.quoteNumber}. To bind the renewal, confirm acceptance with your producer by `
+    + `${usDate(m.validUntil)}${m.subjectivities.length ? " and provide the following:" : "."}`;
 const pctText = (p: number | null) => (p === null ? "" : `${p >= 0 ? "+" : ""}${p}%`);
 
 /** Label, expiring, renewing, change: one row of the three-column money table. */
@@ -118,8 +124,7 @@ export async function renderRenewalMemoPdf(m: RenewalMemo): Promise<Uint8Array> 
 
   w.ensure(90);  // keep the heading with its paragraph
   w.heading("Next steps");
-  w.para(`Please review the enclosed quotation ${m.quoteNumber}. To bind the renewal, confirm acceptance with your producer before `
-    + `${usDate(m.validUntil)}${m.subjectivities.length ? " and provide the following:" : "."}`, { size: 9.5 });
+  w.para(nextStepsText(m), { size: 9.5 });
   m.subjectivities.forEach((s, i) => w.para(`${i + 1}.  ${s}`, { size: 9.5 }));
 
   w.y -= 6;

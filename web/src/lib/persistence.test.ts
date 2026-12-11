@@ -1201,3 +1201,190 @@ test("a value the active rates can't rate is refused under its field, and the sa
     restore();
   }
 });
+
+// --- the Dec 10 review: submissions, quotes, policies and renewals (CR-206, CR-209, CR-216, CR-239, CR-240, CR-251) ---
+
+// Imported where used: a top-level await this far down lets the earlier tests, and the teardown, run before it resolves.
+const listInsureds = async () => (await import("./insureds.ts")).listInsureds();
+const loadTimeline = async (id: string) => (await import("./timeline.ts")).loadTimeline(id);
+
+/** A file in review whose applicant reads as given, then accepted. */
+async function acceptedAs(applicant: { name?: string; fein: string }) {
+  const sub = await newSubmission({ accept: false });
+  await customerDb.query(
+    "UPDATE submissions SET data = jsonb_set(jsonb_set(data, '{applicant,fein}', to_jsonb($2::text)), '{applicant,name}', to_jsonb($3::text)) WHERE id = $1",
+    [sub.id, applicant.fein, applicant.name ?? sub.applicant_name]);
+  await acceptSubmission(sub.id, ACTOR);
+  return fresh(sub.id);
+}
+
+const insuredRow = async (id: string) =>
+  (await customerDb.query<{ name: string; fein: string; state: string }>("SELECT name, fein, state FROM insureds WHERE id = $1", [id])).rows[0];
+
+test("a placeholder FEIN such as Applied for matches no customer: each company gets its own (CR-206)", options, async () => {
+  const a = await acceptedAs({ fein: "Applied for" });
+  const b = await acceptedAs({ fein: "Applied for" });
+  const c = await acceptedAs({ fein: "N/A" });
+  assert.equal(new Set([a.insured_id, b.insured_id, c.insured_id]).size, 3, "three companies, three customers");
+  for (const s of [a, b, c]) {
+    assert.deepEqual(await insuredRow(s.insured_id!), { name: s.applicant_name, fein: "", state: "TX" });
+    assert.deepEqual(await actions("insured", s.insured_id!), ["insured.created"]);
+  }
+  assert.equal(a.data.applicant.fein, "Applied for", "the broker's text stays on the file");
+
+  // Without a FEIN, the same name in the same state is the same customer, as for a renewal (CR-111).
+  const again = await acceptedAs({ name: a.applicant_name, fein: "Pending" });
+  assert.equal(again.insured_id, a.insured_id);
+  assert.deepEqual(await actions("insured", a.insured_id!), ["insured.created"], "not created twice");
+
+  // A reopened file corrected to a placeholder keeps its customer and the FEIN it had.
+  const real = await newSubmission();
+  const feinWas = (await insuredRow(real.insured_id!)).fein;
+  await reopenIntake(real, ACTOR);
+  await saveReview(real.id, { "applicant.fein": "N/A" }, ACTOR);
+  await acceptSubmission(real.id, ACTOR);
+  assert.equal((await fresh(real.id)).insured_id, real.insured_id);
+  assert.equal((await insuredRow(real.insured_id!)).fein, feinWas);
+});
+
+test("a FEIN correction that moves a customer's only file removes the customer it leaves, on the record (CR-239)", options, async () => {
+  const other = await newSubmission();
+  const otherFein = (await insuredRow(other.insured_id!)).fein;
+  const moved = await ratedSubmission();
+  const left = moved.insured_id!;
+  const was = await insuredRow(left);
+  await reopenIntake(await fresh(moved.id), ACTOR);
+  await saveReview(moved.id, { "applicant.fein": otherFein }, ACTOR);
+  await acceptSubmission(moved.id, ACTOR);
+
+  assert.equal((await fresh(moved.id)).insured_id, other.insured_id);
+  assert.equal((await customerDb.query("SELECT 1 FROM insureds WHERE id = $1", [left])).rowCount, 0, "no empty customer left behind");
+  assert.ok(!(await listInsureds()).some((i) => i.id === left), "nor on Customers");
+  const [last] = await auditTrail("insured", left);
+  assert.equal(last.action, "insured.removed");
+  assert.deepEqual(last.before, was);
+  assert.deepEqual(last.after, { moved_to: other.insured_id });
+  // Its FEIN is free again: the company that really has it gets a customer of its own.
+  const owner = await acceptedAs({ fein: was.fein });
+  assert.notEqual(owner.insured_id, left);
+  assert.notEqual(owner.insured_id, other.insured_id);
+
+  // A customer with another file keeps it, and stays.
+  const first = await newSubmission();
+  const shared = (await insuredRow(first.insured_id!)).fein;
+  const second = await acceptedAs({ fein: shared });
+  assert.equal(second.insured_id, first.insured_id);
+  await reopenIntake(second, ACTOR);
+  await saveReview(second.id, { "applicant.fein": otherFein }, ACTOR);
+  await acceptSubmission(second.id, ACTOR);
+  assert.equal((await fresh(second.id)).insured_id, other.insured_id);
+  assert.equal((await insuredRow(first.insured_id!)).fein, shared, "the customer with another file stays as it was");
+  assert.ok(!(await actions("insured", first.insured_id!)).includes("insured.removed"));
+});
+
+test("if moving the quotes fails after a FEIN correction, the accept still stands and the next quote moves them (CR-240)", options, async (t) => {
+  const other = await newSubmission();
+  const moved = await ratedSubmission();
+  const v1 = await issueQuote(moved, period(), ACTOR);
+  await reopenIntake(await fresh(moved.id), ACTOR);
+  await saveReview(moved.id, { "applicant.fein": (await insuredRow(other.insured_id!)).fein }, ACTOR);
+
+  const realConnect = policyDb.connect.bind(policyDb) as (...a: unknown[]) => Promise<never>;
+  let failed = false;
+  const down = t.mock.method(policyDb, "connect", (async (...args: unknown[]) => {
+    if (args.length) return realConnect(...args);   // the pool's own query() passes a callback: leave those alone
+    const client = await realConnect() as unknown as { query: (...a: unknown[]) => Promise<unknown>; release: (...a: unknown[]) => void };
+    const [query, release] = [client.query.bind(client), client.release.bind(client)];
+    client.query = (...a) => {
+      if (!failed && /SET insured_id/.test(String(a[0]))) { failed = true; return Promise.reject(new Error("policy database down")); }
+      return query(...a);
+    };
+    client.release = (...a) => {
+      delete (client as Partial<typeof client>).query;
+      delete (client as Partial<typeof client>).release;
+      release(...a);
+    };
+    return client;
+  }) as never);
+  const logged = t.mock.method(console, "error", () => {});
+
+  await acceptSubmission(moved.id, ACTOR);   // resolves: the file is accepted, whatever happened to the quotes
+  down.mock.restore();
+  assert.ok(failed, "the move was tried and failed");
+  assert.ok(logged.mock.calls.some((c) => String(c.arguments[0]).includes(moved.reference)), "and the log says which file");
+  const accepted = await fresh(moved.id);
+  assert.equal(accepted.status, "accepted");
+  assert.equal(accepted.insured_id, other.insured_id);
+  assert.equal((await getQuote(v1.id))!.insured_id, moved.insured_id, "v1 didn't move");
+
+  const v2 = await issueQuote(accepted, period(), ACTOR);
+  const { rows } = await policyDb.query<{ version: number; insured_id: string }>("SELECT version, insured_id FROM quotes WHERE submission_id = $1 ORDER BY version", [moved.id]);
+  assert.deepEqual(rows, [{ version: 1, insured_id: other.insured_id }, { version: 2, insured_id: other.insured_id }], "every quote of the file is on the file's customer");
+  assert.equal(v2.insured_id, other.insured_id);
+  assert.ok((await actions("quote", v1.id)).includes("quote.insured_changed"));
+});
+
+test("a non-renewal made while a renewal is being started stops the start, and nothing is left behind (CR-216)", options, async () => {
+  const book = await bookPolicy();
+  duringRating = async () => { await nonRenewPolicy("book", book, { reason: "Loss history" }, ACTOR); };
+  await assert.rejects(startRenewal("book", book, ACTOR), /is marked non-renewed/);
+  const { rows } = await policyDb.query<{ renewal_status: string; renewal_submission_id: string | null }>(
+    "SELECT renewal_status, renewal_submission_id FROM book_policies WHERE id = $1", [book]);
+  assert.deepEqual(rows[0], { renewal_status: "non_renewed", renewal_submission_id: null }, "the non-renewal stands");
+  assert.equal((await customerDb.query("SELECT 1 FROM submissions WHERE renewal_of->>'policy_id' = $1", [book])).rowCount, 0);
+  assert.deepEqual(await actions("book_policy", book), ["renewal.non_renewed"]);
+});
+
+test("a reopen whose intake side fails to commit leaves no row saying it happened (CR-251)", options, async (t) => {
+  const sub = await ratedSubmission();
+  const realConnect = customerDb.connect.bind(customerDb) as (...a: unknown[]) => Promise<never>;
+  let failed = false;
+  const down = t.mock.method(customerDb, "connect", (async (...args: unknown[]) => {
+    if (args.length) return realConnect(...args);
+    const client = await realConnect() as unknown as { query: (...a: unknown[]) => Promise<unknown>; release: (...a: unknown[]) => void };
+    const [query, release] = [client.query.bind(client), client.release.bind(client)];
+    client.query = (...a) => {
+      if (!failed && a[0] === "COMMIT") { failed = true; return Promise.reject(new Error("commit failed")); }
+      return query(...a);
+    };
+    client.release = (...a) => {
+      delete (client as Partial<typeof client>).query;
+      delete (client as Partial<typeof client>).release;
+      release(...a);
+    };
+    return client;
+  }) as never);
+  await assert.rejects(reopenIntake(await fresh(sub.id), ACTOR), /commit failed/);
+  down.mock.restore();
+  assert.equal((await fresh(sub.id)).status, "accepted");
+  assert.ok(!(await actions("submission", sub.id)).includes("submission.intake_reopened"));
+
+  await reopenIntake(await fresh(sub.id), ACTOR);
+  assert.equal((await actions("submission", sub.id)).filter((a) => a === "submission.intake_reopened").length, 1);
+});
+
+test("a renewal's case history holds the expiring policy's renewal events and its rating, not that policy's own history (CR-209)", options, async (t) => {
+  const book = await bookPolicy();
+  const bookNumber = (await policyDb.query<{ policy_number: string }>("SELECT policy_number FROM book_policies WHERE id = $1", [book])).rows[0].policy_number;
+  const { submissionId } = await startRenewal("book", book, ACTOR);
+  await declineSubmission(await fresh(submissionId), { reason: "Loss history" }, ACTOR);
+
+  const prefixes: string[] = [];
+  const stubbed = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/ratings")) { prefixes.push(url.searchParams.get("reference_prefix") ?? ""); return Response.json([]); }
+    return stubbed(input);
+  }) as typeof fetch);
+
+  const history = await loadTimeline(submissionId);
+  const on = (id: string) => history.events.filter((e) => e.entityId === id).map((e) => e.action);
+  assert.deepEqual(on(book).sort(), ["renewal.non_renewed", "renewal.started"]);
+  assert.ok(prefixes.includes(`${bookNumber} expiring`), prefixes.join());
+
+  // A UW Desktop policy's renewal: its renewal events, but not the bind and booking of the term it renews.
+  const policy = await bindQuote((await issueQuote(await ratedSubmission(), period(), ACTOR)).id, new Set(), ACTOR);
+  const next = await startRenewal("desktop", policy.id, ACTOR);
+  const desktop = await loadTimeline(next.submissionId);
+  assert.deepEqual(desktop.events.filter((e) => e.entityId === policy.id).map((e) => e.action), ["renewal.started"]);
+});

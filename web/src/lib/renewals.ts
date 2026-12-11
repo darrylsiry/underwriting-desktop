@@ -5,6 +5,7 @@ import { whenDate } from "./time.ts";
 import type { PoolClient } from "pg";
 import { audit, type AuditEvent } from "./audit";
 import { customerDb, policyDb } from "./db";
+import { insuredWithoutFein } from "./insureds";
 import { formsFor, quoteLimits, type ProducerFields } from "./quote-terms";
 import { rateOn, rateVersionId } from "./rating-api";
 import { claimsOnFile } from "./book-metrics.ts";
@@ -96,20 +97,6 @@ const EMPTY_EXTRACTION = (data: SubmissionData): Extraction => ({
 });
 
 /**
- * The customer record for a policy with no FEIN to match on. Names aren't unique between companies, so
- * only an insured with the same name and state and no FEIN of its own is the same one (CR-111). The
- * lock, held until the caller's transaction ends, stops two renewals both creating it.
- */
-async function insuredWithoutFein(name: string, state: string, client: { query: typeof customerDb.query }): Promise<{ id: string; created: boolean }> {
-  await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`insured:${name}:${state}`]);
-  const found = (await client.query<{ id: string }>(
-    "SELECT id FROM insureds WHERE name = $1 AND state = $2 AND fein = '' ORDER BY created_at LIMIT 1", [name, state])).rows[0];
-  if (found) return { id: found.id, created: false };
-  const made = (await client.query<{ id: string }>("INSERT INTO insureds (name, fein, state) VALUES ($1, '', $2) RETURNING id", [name, state])).rows[0];
-  return { id: made.id, created: true };
-}
-
-/**
  * The renewal a policy points at, or null when that submission doesn't exist: a claim stranded by a failed
  * start from before CR-084, which 404ed for good. It's released here, on the record (CR-140), so the renewal can start again.
  */
@@ -188,6 +175,21 @@ export async function startRenewal(source: "book" | "desktop", policyId: string,
   let policy: PoolClient | undefined;
   let submissionCommitted = false;
   try {
+    // The policy side is locked first and the customer side second, as every change to a file takes them (CR-220).
+    policy = await policyDb.connect();
+    await policy.query("BEGIN");
+    // Read under the lock, so the audit says what it really was: the seeded book holds some already in progress (CR-167).
+    const was = (await policy.query<{ renewal_status: RenewalStatus; renewal_submission_id: string | null }>(
+      `SELECT renewal_status, renewal_submission_id FROM ${table} WHERE id = $1 FOR UPDATE`, [policyId])).rows[0];
+    // CR-216: checked again under the lock. A non-renewal made while the expiring premium was being rated stands.
+    if (was?.renewal_status === "non_renewed") throw new Error(`${exp!.policy_number} is marked non-renewed; reverse that to renew it`);
+    // A second click waits on the lock above, then finds the renewal the first one started.
+    if (was?.renewal_submission_id) {
+      await policy.query("ROLLBACK");
+      return { submissionId: was.renewal_submission_id, created: false };
+    }
+    const statusWas = was?.renewal_status;
+
     customer = await customerDb.connect();
     await customer.query("BEGIN");
     let insuredCreated = false;
@@ -206,20 +208,11 @@ export async function startRenewal(source: "book" | "desktop", policyId: string,
       "INSERT INTO worksheets (submission_id, rating_inputs, schedule, updated_by) VALUES ($1, $2, $3, $4)",
       [submissionId, exp!.rating_inputs, JSON.stringify(exp!.schedule), actor]);
 
-    policy = await policyDb.connect();
-    await policy.query("BEGIN");
-    // Read under the lock, so the audit says what it really was: the seeded book holds some already in progress (CR-167).
-    const statusWas = (await policy.query<{ renewal_status: RenewalStatus }>(`SELECT renewal_status FROM ${table} WHERE id = $1 FOR UPDATE`, [policyId])).rows[0]?.renewal_status;
-    // Conditional, so two clicks can't start two renewals: the second waits here, then loses and rolls its inserts back.
+    // Conditional too, so a policy is claimed by one renewal at most, and never once non-renewed (CR-216).
     const claimed = await policy.query(
-      `UPDATE ${table} SET renewal_status = 'in_progress', renewal_submission_id = $2 WHERE id = $1 AND renewal_submission_id IS NULL`,
+      `UPDATE ${table} SET renewal_status = 'in_progress', renewal_submission_id = $2 WHERE id = $1 AND renewal_submission_id IS NULL AND renewal_status <> 'non_renewed'`,
       [policyId, submissionId]);
-    if (!claimed.rowCount) {
-      await policy.query("ROLLBACK");
-      await customer.query("ROLLBACK");
-      const winner = (await policyDb.query<{ renewal_submission_id: string }>(`SELECT renewal_submission_id FROM ${table} WHERE id = $1`, [policyId])).rows[0];
-      return { submissionId: winner.renewal_submission_id, created: false };
-    }
+    if (!claimed.rowCount) throw new Error(`${exp!.policy_number} changed while its renewal was being started. Reload and try again.`);
 
     const correlationId = crypto.randomUUID();
     const premium = money(exp!.premium);

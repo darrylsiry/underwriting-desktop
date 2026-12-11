@@ -161,8 +161,9 @@ export async function reopenIntake(sub: SubmissionRow, actor: string): Promise<v
       const done = await customer.query(
         "UPDATE submissions SET status = 'needs_review', reviewed_by = NULL, reviewed_at = NULL WHERE id = $1 AND status = 'accepted'", [sub.id]);
       if (!done.rowCount) throw new Error(`${sub.reference} isn't accepted, so there is nothing to reopen`);
-      await audit({ actor, action: "submission.intake_reopened", entityType: "submission", entityId: sub.id,
-        summary: `${sub.reference}: intake reopened for corrections`, before: { status: "accepted" }, after: { status: "needs_review" } });
+      // In the policy transaction, as the decline's and the reopen's are: a reopen that doesn't commit leaves no row (CR-251).
+      await audit([{ actor, action: "submission.intake_reopened", entityType: "submission", entityId: sub.id,
+        summary: `${sub.reference}: intake reopened for corrections`, before: { status: "accepted" }, after: { status: "needs_review" } }], policyClient);
     });
   });
 }

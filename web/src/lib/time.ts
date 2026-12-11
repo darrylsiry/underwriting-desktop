@@ -49,10 +49,14 @@ export const when = (d: Date | string) =>
     timeZone: DISPLAY_TIME_ZONE, month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
   });
 
-/** `Oct 31, 2026` — the one on-screen date format (UX-025). Accepts `YYYY-MM-DD` or a Date. */
+/**
+ * `Oct 31, 2026` — the one on-screen date format (UX-025). Accepts `YYYY-MM-DD`, or a timestamp as a Date or an ISO
+ * string, which shows on the app's date (todayIso), never its UTC date: a decline at 8:30 PM is that day's (CR-193).
+ */
 export const whenDate = (d: Date | string) => {
-  const date = typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(`${d}T12:00:00Z`) : new Date(d);
-  return date.toLocaleDateString("en-US", { timeZone: typeof d === "string" ? "UTC" : DISPLAY_TIME_ZONE, dateStyle: "medium" });
+  const at = new Date(d);
+  const day = typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : Number.isNaN(at.getTime()) ? null : todayIso(at);
+  return (day ? new Date(`${day}T12:00:00Z`) : at).toLocaleDateString("en-US", { timeZone: "UTC", dateStyle: "medium" });
 };
 
 /**

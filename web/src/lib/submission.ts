@@ -120,6 +120,15 @@ export function normalizeFein(raw: string): string {
   return digits.length === 9 ? `${digits.slice(0, 2)}-${digits.slice(2)}` : text;
 }
 
+/**
+ * CR-206: the FEIN a customer is matched on, or "" when the box holds none. "N/A", "Applied for", a short number and a
+ * placeholder like 00-0000000 name no company, so they must never match one: they read as no FEIN on file.
+ */
+export function feinKey(raw: unknown): string {
+  const fein = normalizeFein(String(raw ?? ""));
+  return /^\d{2}-\d{7}$/.test(fein) && !/^(\d)\1-\1{7}$/.test(fein) ? fein : "";
+}
+
 /** Text shown in an input for a stored value. */
 export function toInput(type: FieldType, v: Value): string {
   if (isEmpty(v)) return "";
@@ -183,6 +192,7 @@ export function attention(path: string, value: Value, meta: FieldMeta | undefine
   if (missingRequired(path, value)) return "Required for rating";
   if (isEmpty(value)) return null;
   if (conflicted) return "Documents disagree";
+  if (path === "applicant.fein" && !feinKey(value)) return "Not a nine-digit FEIN";   // CR-206: it won't match the customer
   if (!meta) return null;
   if (meta.basis === "inferred") return "Inferred, not stated";
   if (meta.confidence < 0.9) return "Low confidence";

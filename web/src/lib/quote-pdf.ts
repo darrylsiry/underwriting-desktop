@@ -1,6 +1,7 @@
-import { SUBJECTIVITY_DUE_DAYS } from "./bind-rules";
-import { MUTED, createDocument, masthead, money, parties, premiumBlock, surplusLinesNotice, usDate, keyTerms } from "./pdf-writer";
-import { todayIso } from "./time";
+// .ts so node:test can load this module (CR-247, CR-248)
+import { SUBJECTIVITY_DUE_DAYS } from "./bind-rules.ts";
+import { MUTED, createDocument, masthead, money, parties, premiumBlock, surplusLinesNotice, usDate, keyTerms } from "./pdf-writer.ts";
+import { todayIso } from "./time.ts";
 
 export type QuoteDocument = {
   quoteNumber: string;
@@ -82,6 +83,7 @@ export async function renderQuotePdf(q: QuoteDocument): Promise<Uint8Array> {
 
   w.heading(`Subjectivities (due within ${SUBJECTIVITY_DUE_DAYS} days of binding unless received first)`);
   q.subjectivities.forEach((s, i) => w.para(`${i + 1}.  ${s}`));
+  if (!q.subjectivities.length) w.para("None.");   // CR-248: not an empty heading
 
   w.heading("Forms and endorsements (illustrative)");
   for (const f of q.forms) w.para(`•  ${f}`, { size: 8.5 });

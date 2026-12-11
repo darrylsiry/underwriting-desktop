@@ -100,6 +100,7 @@ test("loss runs are requested whatever the tenure, sized to it (CR-062)", () => 
   assert.deepEqual(codes(ctx({ data: { ...ctx().data, applicant: {} } as unknown as SubmissionData })), []);   // a loss run is on file
   assert.equal(lossRunYears(1), "all 1 year in business");
   assert.equal(lossRunYears(14), "5 years");
+  assert.equal(lossRunYears(0), "all months in business (under a year)", "not all 0 years (CR-198)");
   assert.equal(lossRunYears(null), "5 years");
 });
 

@@ -80,7 +80,8 @@ export default async function PoliciesPage({ searchParams }: { searchParams: Pro
                 <td className="whitespace-nowrap px-4 py-2 text-xs">
                   {open.length
                     ? <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-800">{open.length} open, due {whenDate(open[0].due_date!)}</span>
-                    : <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">all received</span>}
+                    : p.subjectivities.length ? <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-700">all received</span>
+                    : <span className="text-slate-500">—</span>/* CR-248: none to receive */}
                 </td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs text-slate-500">{p.bound_by}, <time dateTime={iso(p.bound_at)}>{when(p.bound_at)}</time></td>
                 <td className="whitespace-nowrap px-4 py-2 text-xs">

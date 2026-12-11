@@ -174,6 +174,7 @@ export function referralFlags(ctx: ReferralContext): Flag[] {
 
 /** How much loss history to ask for: five years, or every year of a business younger than that. */
 export function lossRunYears(yearsInBusiness: unknown): string {
+  if (yearsInBusiness === 0) return "all months in business (under a year)";   // CR-198: not "all 0 years"
   return typeof yearsInBusiness === "number" && yearsInBusiness < 5
     ? `all ${yearsInBusiness} year${yearsInBusiness === 1 ? "" : "s"} in business`
     : "5 years";

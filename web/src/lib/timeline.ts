@@ -1,6 +1,7 @@
 import { customerDb, policyDb } from "./db";
 import { RATING_TIMEOUT_MS } from "./rating-api";
 import { RATING_SERVICE_URL } from "./services";
+import type { ExpiringPolicy } from "./renewal-compare";
 import { DISPLAY_TIME_ZONE, isIsoDate } from "./time";
 import {
   fromDesktop, fromRateAdmin, fromRating, isSubmissionId, merge, onPage, pageEnd,
@@ -55,8 +56,8 @@ export async function loadTimeline(submissionId?: string, range: TimelineRange =
 
   if (submissionId) {
     if (!isSubmissionId(submissionId)) return notFound;
-    const sub = (await customerDb.query<{ id: string; reference: string; applicant_name: string; insured_id: string | null }>(
-      "SELECT id, reference, applicant_name, insured_id FROM submissions WHERE id = $1", [submissionId])).rows[0];
+    const sub = (await customerDb.query<{ id: string; reference: string; applicant_name: string; insured_id: string | null; kind: string; renewal_of: ExpiringPolicy | null }>(
+      "SELECT id, reference, applicant_name, insured_id, kind, renewal_of FROM submissions WHERE id = $1", [submissionId])).rows[0];
     if (!sub) return notFound;
     scope = { submissionId: sub.id, reference: sub.reference, applicant: sub.applicant_name };
     const [quotes, policies] = await Promise.all([
@@ -67,12 +68,17 @@ export async function loadTimeline(submissionId?: string, range: TimelineRange =
       ["submission", sub.id], ...quotes.rows.map((q) => ["quote", q.id]), ...policies.rows.map((p) => ["policy", p.id]),
       ...(sub.insured_id ? [["insured", sub.insured_id]] : []),
     ];
+    // CR-209: a renewal's history includes what happened to the policy it renews (started, non-renewed, renewed) and the
+    // rating that reproduced its premium; not that policy's own bind and bookings, which belong to the file it came from.
+    const exp = sub.kind === "renewal" ? sub.renewal_of : null;
     desktopRows = (await policyDb.query<DesktopRow>(
-      `SELECT * FROM audit_events WHERE (entity_type, entity_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+      `SELECT * FROM audit_events WHERE ((entity_type, entity_id) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+           OR (entity_type = $4 AND entity_id = $5 AND action LIKE 'renewal.%'))
          AND ($3::text IS NULL OR correlation_id::text = $3)
        ORDER BY occurred_at DESC, id DESC LIMIT ${LIMIT}`,
-      [entities.map((e) => e[0]), entities.map((e) => e[1]), correlation])).rows;
-    const prefixes = [sub.reference, ...new Set(quotes.rows.map((q) => q.quote_number))];
+      [entities.map((e) => e[0]), entities.map((e) => e[1]), correlation,
+       exp ? (exp.source === "book" ? "book_policy" : "policy") : null, exp?.policy_id ?? null])).rows;
+    const prefixes = [sub.reference, ...new Set(quotes.rows.map((q) => q.quote_number)), ...(exp ? [`${exp.policy_number} expiring`] : [])];
     if (!correlation) {
       ratingRows = (await Promise.all(prefixes.map((p) =>
         ratingApi<RatingRow>(`/ratings?reference_prefix=${encodeURIComponent(p)}&limit=${LIMIT}`, warnings)))).flat();

@@ -363,7 +363,7 @@ export default async function WorkbenchPage({ params, searchParams }: Props) {
                       <BindForm action={bindAction.bind(null, id, latest.id)} label={`Bind ${latest.quote_number} v${latest.version} for ${money(latest.total)}`} subjectivities={latest.subjectivities}
                         heading={<>
                           <p className="text-sm font-medium">Bind {latest.quote_number} v{latest.version}</p>
-                          <p className="text-xs text-slate-500">Tick subjectivities already received. The rest stay open on the binder, due in 30 days.</p>
+                          {latest.subjectivities.length > 0 && <p className="text-xs text-slate-500">Tick subjectivities already received. The rest stay open on the binder, due in 30 days.</p>/* CR-248 */}
                         </>}>
                         {/* UX-009 "Binding…"; UX-003 outlined when the worksheet differs from what was quoted. */}
                         <SubmitButton pending="Binding…"

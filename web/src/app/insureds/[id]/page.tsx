@@ -59,7 +59,7 @@ export default async function InsuredPage({ params }: { params: Promise<{ id: st
                 <tr key={p.id} className="border-t border-slate-100">
                   <td className="px-4 py-2 font-mono text-xs"><RowLink href={`/policies/${p.id}`}>{p.policy_number}</RowLink></td>
                   <td className="px-4 py-2 tabular-nums text-xs">{whenDate(p.effective_date)} → {whenDate(p.expiration_date)} <Pill status={policyPeriodState(p, todayIso())} /></td>
-                  <td className="px-4 py-2 text-xs">{open ? <Pill status="open" /> : <Pill status="received" />}{open ? ` ${open} subjectivit${open === 1 ? "y" : "ies"}` : ""}</td>
+                  <td className="px-4 py-2 text-xs">{open ? <Pill status="open" /> : p.subjectivities.length ? <Pill status="received" /> : <span className="text-slate-500">—</span>/* CR-248 */}{open ? ` ${open} subjectivit${open === 1 ? "y" : "ies"}` : ""}</td>
                   <td className="px-4 py-2 text-right tabular-nums">{money(p.premium)}</td>
                   <td className="px-4 py-2 text-right tabular-nums">{money(p.total)}</td>
                 </tr>

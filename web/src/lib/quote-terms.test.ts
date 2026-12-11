@@ -10,7 +10,7 @@ const data = (applicant: Record<string, string>) => ({ applicant } as unknown as
 
 test("subjectivities follow the file's gaps", () => {
   assert.deepEqual(
-    suggestedSubjectivities([flag("NO_LOSS_RUNS"), flag("CLASS_INFERRED")], data({ street: "", zip: "", fein: "86-1" })),
+    suggestedSubjectivities([flag("NO_LOSS_RUNS"), flag("CLASS_INFERRED")], data({ street: "", zip: "", fein: "86-1234567" })),
     [
       "Signed and dated application",
       "Five years of currently valued loss runs, satisfactory to the company",
@@ -18,11 +18,23 @@ test("subjectivities follow the file's gaps", () => {
       "Complete named insured details (street, zip)",
     ],
   );
-  assert.deepEqual(suggestedSubjectivities([], data({ street: "1 Main", zip: "1", fein: "1" })), ["Signed and dated application"]);
+  assert.deepEqual(suggestedSubjectivities([], data({ street: "1 Main", zip: "1", fein: "12-3456789" })), ["Signed and dated application"]);
   // A younger business is asked for all of its years (CR-062).
-  const young = { applicant: { street: "1 Main", zip: "1", fein: "1", years_in_business: 2 } } as unknown as SubmissionData;
+  const young = { applicant: { street: "1 Main", zip: "1", fein: "12-3456789", years_in_business: 2 } } as unknown as SubmissionData;
   assert.deepEqual(suggestedSubjectivities([flag("NO_LOSS_RUNS")], young),
     ["Signed and dated application", "Currently valued loss runs for all 2 years in business, satisfactory to the company"]);
+  // CR-198: a business in its first year isn't asked for "all 0 years".
+  const brandNew = { applicant: { ...young.applicant, years_in_business: 0 } } as unknown as SubmissionData;
+  assert.deepEqual(suggestedSubjectivities([flag("NO_LOSS_RUNS")], brandNew),
+    ["Signed and dated application", "Currently valued loss runs for all months in business (under a year), satisfactory to the company"]);
+});
+
+test("a FEIN that isn't nine digits is asked for, like a missing one (CR-206)", () => {
+  for (const fein of ["Applied for", "N/A", "86-12345", "00-0000000"]) {
+    assert.deepEqual(suggestedSubjectivities([], data({ street: "1 Main", zip: "75001", fein })),
+      ["Signed and dated application", "Complete named insured details (FEIN)"], fein);
+  }
+  assert.deepEqual(suggestedSubjectivities([], data({ street: "1 Main", zip: "75001", fein: "861234567" })), ["Signed and dated application"]);
 });
 
 test("dates", () => {
@@ -57,10 +69,15 @@ test("dates that aren't on the calendar are refused before anything is rated (CR
   assert.throws(() => quotePeriod({ effective_date: "2026-03-01", expiration_date: "2027-02-30" }), /^Error: Expiration: use YYYY-MM-DD/);
 });
 
-test("the leap day: what the forms pre-fill, renewals roll to and seeding sets is what's accepted (CR-113)", () => {
-  assert.equal(addYears("2028-02-29", 1), "2029-03-01");
-  assert.deepEqual(quotePeriod({ effective_date: "2028-02-29", expiration_date: "2029-03-01" }), { effective: "2028-02-29", expiration: "2029-03-01" });
-  assert.throws(() => quotePeriod({ effective_date: "2028-02-29", expiration_date: "2029-02-28" }), /^Error: Expiration must be Mar 1, 2029/);
+test("the leap day: what the forms pre-fill, renewals roll to and seeding sets is what's accepted (CR-113, CR-252)", () => {
+  // CR-252: one year from Feb 29 is Feb 28, not Mar 1, which would be a 366-day term at a twelve-month premium.
+  assert.equal(addYears("2028-02-29", 1), "2029-02-28");
+  assert.equal(addYears("2027-02-28", 1), "2028-02-28", "into a leap year: the same day, not Feb 29");
+  assert.equal(addYears("2028-02-29", 4), "2032-02-29", "leap year to leap year keeps the day");
+  assert.equal(addYears("2028-03-01", 1), "2029-03-01");
+  assert.deepEqual(quotePeriod({ effective_date: "2028-02-29", expiration_date: "" }), { effective: "2028-02-29", expiration: "2029-02-28" });
+  assert.deepEqual(quotePeriod({ effective_date: "2028-02-29", expiration_date: "2029-02-28" }), { effective: "2028-02-29", expiration: "2029-02-28" });
+  assert.throws(() => quotePeriod({ effective_date: "2028-02-29", expiration_date: "2029-03-01" }), /^Error: Expiration must be Feb 28, 2029/);
   // Every effective date over a leap cycle, and the renewal that follows it (renewals effective on the expiration, one year on).
   const day = new Date("2026-01-01T00:00:00Z");
   for (let i = 0; i < 366 * 4; i++, day.setUTCDate(day.getUTCDate() + 1)) {
@@ -71,7 +88,7 @@ test("the leap day: what the forms pre-fill, renewals roll to and seeding sets i
   }
   // The generated data's stated expiration is a real date too.
   const { data } = buildSyntheticCase(rng(1), { effective: "2028-02-29", referrals: "none" }, new Set());
-  assert.equal(data.policy.expiration_date, "2029-03-01");
+  assert.equal(data.policy.expiration_date, "2029-02-28");
 });
 
 test("every limit on a quote is one the underwriter saw on the worksheet (CR-024)", () => {

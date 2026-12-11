@@ -14,6 +14,7 @@ import { NOT_TAKEN_REASONS, closureText } from "@/lib/file-closure";
 import { producerOf } from "@/lib/quote-terms";
 import { driftText, liveQuoteDrift } from "@/lib/quote-drift";
 import { todayIso } from "@/lib/time";
+import { statusText } from "@/lib/text";
 import { closeQuoteAction } from "./actions";
 import { policiesForSubmission } from "@/lib/policies";
 import { getQuote, quoteVersions } from "@/lib/quotes";
@@ -73,7 +74,7 @@ export default async function QuotePage({ params, searchParams }: { params: Prom
           <Link href={`/submissions/${q.submission_id}/workbench`} className="rounded-md bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-600">Bind on the workbench →</Link>
         )}
         {q.status === "superseded" && live && live.id !== q.id && (
-          <RowLink href={`/quotes/${live.id}`}>Superseded by v{live.version} ({live.status}) →</RowLink>
+          <RowLink href={`/quotes/${live.id}`}>Superseded by v{live.version} ({statusText(quoteState(live, todayIso()))}) →</RowLink>/* CR-195 */
         )}
       </div>
       <p className="mt-1 text-sm text-slate-500">

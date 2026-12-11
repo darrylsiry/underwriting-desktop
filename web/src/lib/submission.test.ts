@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { test } from "node:test";
 import { LIMITS } from "./referrals.ts";
-import { attention, FIELD_DEFS, formatValue, fromInput, getPath, isEmpty, isIsoDate, missingForRating, normalizeFein, openAttention, REQUIRED_FOR_RATING, sameValue, SECTIONS, setPath, toInput, type FieldDef, type FieldMeta, type FieldType, type SubmissionData, type Value } from "./submission.ts";
+import { attention, FIELD_DEFS, feinKey, formatValue, fromInput, getPath, isEmpty, isIsoDate, missingForRating, normalizeFein, openAttention, REQUIRED_FOR_RATING, sameValue, SECTIONS, setPath, toInput, type FieldDef, type FieldMeta, type FieldType, type SubmissionData, type Value } from "./submission.ts";
 import { UW_AUTHORITY_PCT } from "./worksheet.ts";
 
 const contract = JSON.parse(fs.readFileSync(new URL("../../../samples/schema.json", import.meta.url), "utf8"));
@@ -76,6 +76,17 @@ test("FEIN formatting variants are one FEIN (CR-040)", () => {
   assert.equal(normalizeFein("  "), "");
   assert.equal(normalizeFein("applied for"), "applied for");
   assert.equal(normalizeFein("74-38109"), "74-38109");   // not nine digits: not ours to reformat
+});
+
+test("only a real nine-digit FEIN identifies a company; a placeholder identifies none (CR-206)", () => {
+  for (const raw of ["74-3810922", "743810922", "EIN 74-3810922"]) assert.equal(feinKey(raw), "74-3810922", raw);
+  for (const raw of ["", "  ", "N/A", "Applied for", "Pending", "none", "74-38109", "74-38109221", "00-0000000", "99-9999999", null, undefined]) assert.equal(feinKey(raw), "", String(raw));
+  // The intake says so where the underwriter looks, until it is settled.
+  assert.equal(attention("applicant.fein", "Applied for", undefined, false), "Not a nine-digit FEIN");
+  assert.equal(attention("applicant.fein", "00-0000000", undefined, false), "Not a nine-digit FEIN");
+  assert.equal(attention("applicant.fein", "74-3810922", undefined, false), null);
+  assert.equal(attention("applicant.fein", "", undefined, false), null, "blank is simply not on file");
+  assert.equal(openAttention("applicant.fein", "Applied for", undefined, false, true), null, "Looks right settles it");
 });
 
 const def = (type: FieldType, label = "Field"): FieldDef => ({ path: "x.y", label, type });

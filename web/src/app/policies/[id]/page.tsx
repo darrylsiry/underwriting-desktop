@@ -112,7 +112,9 @@ export default async function PolicyPage({ params, searchParams }: Props) {
             <dt className="font-medium">Total</dt><dd className="text-right font-semibold tabular-nums">{money(p.total)}</dd>
           </dl>
         </Section>
-        <Section title={`Subjectivities · ${open.length ? `${open.length} open` : "all received"}`}>
+        {/* CR-248: a policy bound with no subjectivities has none, not all received. */}
+        <Section title={`Subjectivities · ${!p.subjectivities.length ? "none" : open.length ? `${open.length} open` : "all received"}`}>
+          {!p.subjectivities.length && <Empty>Bound with no subjectivities.</Empty>}
           <ul className="divide-y divide-slate-100 text-sm">
             {p.subjectivities.map((s, i) => {
               const overdue = s.status === "open" && daysUntil(s.due_date!, today) < 0;
@@ -132,7 +134,7 @@ export default async function PolicyPage({ params, searchParams }: Props) {
               );
             })}
           </ul>
-          <p className="border-t border-slate-100 px-4 py-2 text-xs text-slate-500">The binder is kept as issued; receipts are recorded here.</p>
+          {p.subjectivities.length > 0 && <p className="border-t border-slate-100 px-4 py-2 text-xs text-slate-500">The binder is kept as issued; receipts are recorded here.</p>}
         </Section>
         <ProducerCard producer={producerOf(p.terms)} subject={open.length ? `${p.policy_number}: open subjectivities` : p.policy_number} />
 

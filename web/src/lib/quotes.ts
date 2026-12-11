@@ -7,7 +7,7 @@ import { changeSummary, compareRenewal, type Comparison } from "./renewal-compar
 import { renderRenewalMemoPdf } from "./renewal-memo-pdf";
 import { QUOTE_VALID_DAYS, addDays, formsFor, insuredAddressLines, parseSubjectivities, producerFields, producerLines, quoteLimits, quotePeriod, type ProducerFields } from "./quote-terms";
 import { rateOn } from "./rating-api";
-import type { SubmissionRow } from "./submissions";
+import { quotesToInsured, type SubmissionRow } from "./submissions";
 import { todayIso, whenDate } from "./time";
 import { StaleWorksheetError, type RatingInputs, type ScheduleItem } from "./worksheet";
 import type { Closure } from "./file-closure";
@@ -171,11 +171,16 @@ export async function issueQuote(sub: SubmissionRow, form: QuoteForm, actor: str
     if (bound) throw new Error(`${bound.quote_number} is already bound; changes now need a policy endorsement`);
     // Again, under the per-file lock that a decline or a reopen holds until the file has changed: one made while
     // this quote was being rated is seen here, and the quote isn't issued (CR-221).
-    const now = (await customerDb.query<{ status: string }>("SELECT status FROM submissions WHERE id = $1", [sub.id])).rows[0]?.status ?? sub.status;
+    const file = (await customerDb.query<{ status: string; insured_id: string | null }>("SELECT status, insured_id FROM submissions WHERE id = $1", [sub.id])).rows[0];
+    const now = file?.status ?? sub.status;
     if (now !== "accepted") throw new Error(wrongStatus(sub.reference, now, "accepted"));
+    // The file's insured as it is now: a FEIN correction can have moved the file since the caller read it (CR-183).
+    const insuredId = file ? file.insured_id : sub.insured_id;
     if ((current[0]?.version ?? 0) !== (previous?.version ?? 0)) {
       throw new Error(`${current[0].quote_number} v${current[0].version} was issued on this file just now. Reload to see it before issuing another.`);
     }
+    // CR-240: earlier versions go with the file too, should the move after a FEIN correction have failed.
+    if (insuredId) await quotesToInsured(client, sub.id, insuredId, actor, `moved to ${sub.reference}'s insured with ${quoteNumber} v${version}`, at ?? undefined);
     const superseded = (await client.query<{ id: string; version: number }>(
       "UPDATE quotes SET status = 'superseded' WHERE submission_id = $1 AND status = 'issued' RETURNING id, version", [sub.id])).rows;
     quote = (await client.query<QuoteRow>(
@@ -184,7 +189,7 @@ export async function issueQuote(sub: SubmissionRow, form: QuoteForm, actor: str
          premium, policy_fee, surplus_lines_tax, total, subjectivities, terms, pdf, issued_by, issued_at, memo_pdf, renewal_summary)
        VALUES ($1, $2, 'issued', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        RETURNING ${COLUMNS}`,
-      [quoteNumber, version, sub.id, sub.reference, sub.insured_id, sub.applicant_name, effective, expiration, validUntil,
+      [quoteNumber, version, sub.id, sub.reference, insuredId, sub.applicant_name, effective, expiration, validUntil,
        rating.rating_id, rating.rate_version, inputs, JSON.stringify(ws.schedule), rating,
        rating.premium, rating.policy_fee, rating.surplus_lines_tax, rating.total, subjectivities, terms,
        Buffer.from(pdf), actor, issuedAt, memo ? Buffer.from(memo) : null, comparison],

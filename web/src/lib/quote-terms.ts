@@ -1,7 +1,7 @@
 // Quote terms that don't need the database: suggested subjectivities and dates.
 // Pure module (type-only imports) so node:test can load it.
 import { ROOFING_CLASSES, lossRunYears, type Flag } from "./referrals.ts";   // .ts so node:test can load this pure module too
-import { isIsoDate, type Loss, type SubmissionData, type Value } from "./submission.ts";
+import { feinKey, isIsoDate, type Loss, type SubmissionData, type Value } from "./submission.ts";
 import { whenDate } from "./time.ts";
 import type { RatingInputs } from "./worksheet";
 
@@ -24,7 +24,8 @@ export function suggestedSubjectivities(flags: Flag[], data: SubmissionData): st
   }
   if (codes.has("NY_LABOR_LAW")) out.push("Executed contractual risk transfer for all NY projects (Labor Law 240/241)");
   if (codes.has("LARGE_OPEN_CLAIM") || codes.has("OPEN_CLAIMS_NO_DETAIL")) out.push("Current adjuster's status report on open claims");
-  const missing = (["street", "zip", "fein"] as const).filter((k) => !String(data.applicant?.[k] ?? "").trim());
+  // CR-206: "Applied for" or "N/A" is no FEIN, so the broker is asked for one.
+  const missing = (["street", "zip", "fein"] as const).filter((k) => (k === "fein" ? !feinKey(data.applicant?.fein) : !String(data.applicant?.[k] ?? "").trim()));
   if (missing.length) out.push(`Complete named insured details (${missing.join(", ").replace("fein", "FEIN")})`);
   return out;
 }
@@ -76,7 +77,9 @@ export function addDays(isoDate: string, days: number): string {
 
 export function addYears(isoDate: string, years: number): string {
   const d = new Date(`${isoDate}T00:00:00Z`);
+  const month = d.getUTCMonth();
   d.setUTCFullYear(d.getUTCFullYear() + years);
+  if (d.getUTCMonth() !== month) d.setUTCDate(0);   // CR-252: Feb 29 + 1 year is Feb 28, not Mar 1 (a 366-day term)
   return d.toISOString().slice(0, 10);
 }
 

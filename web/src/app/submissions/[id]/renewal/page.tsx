@@ -78,7 +78,7 @@ export default async function RenewalPage({ params, searchParams }: Props) {
   const policy = policies[0];
   const trail = await auditTrail("submission", id);
   const effective = quoteFormEffective(latest, String(sub.data.policy?.effective_date ?? exp.expiration_date), trail);   // CR-181
-  const expiration = latest?.expiration_date ?? addYears(effective, 1);
+  const expiration = addYears(effective, 1);   // CR-222: the period the form will issue, not the last quote's
   const gap = coverageGapNote(exp.expiration_date, effective);
   const expiringHref = exp.source === "book" ? `/policies/book/${exp.policy_id}` : `/policies/${exp.policy_id}`;
 
@@ -96,6 +96,8 @@ export default async function RenewalPage({ params, searchParams }: Props) {
   const { quoteCurrent, drift } = quoteDrift(latestFull, ws, sub);
   const subjectivities = quoteFormSubjectivities(sub, ws, flags, latestFull, trail);   // UX-094
   const blocked = unbindableReason(latest, latest ? quoteState(latest, todayIso()) : null);   // UX-093
+  // CR-186: only a quote still on offer can be bound; an expired or closed one gets a new version instead.
+  const bindable = !!latest && quoteState(latest, todayIso()) === "issued";
   const chips = worksheetChips({
     policyNumber: policy?.policy_number, quote: latest ? { number: latest.quote_number, version: latest.version, state: quoteState(latest, todayIso()) } : null, quoteCurrent,
     hasRating: !!ws.last_rating, rated, ready, openReferrals: openReferrals.length,
@@ -249,7 +251,7 @@ export default async function RenewalPage({ params, searchParams }: Props) {
               )}
               {drift.length > 0 && latest && <QuoteDriftNotice quote={latest} changes={drift} newTotal={rated && ws.last_rating ? ws.last_rating.total : null} blocked={blocked} />}
               {/* UX-042: with a current quote out, the likely next step is to bind; revising stays one click away (the workbench's pattern). */}
-              {!policy && ready && latest && quoteCurrent ? (
+              {!policy && ready && latest && quoteCurrent && bindable ? (
                 <>
                   <Link href={`/submissions/${id}/workbench`} className="block rounded-md bg-emerald-700 px-4 py-2 text-center text-sm font-medium text-white hover:bg-emerald-600">
                     Bind {latest.quote_number} v{latest.version} on the workbench →
@@ -271,7 +273,7 @@ export default async function RenewalPage({ params, searchParams }: Props) {
                   {!rated ? "Rate the renewing terms to quote." : <><RowLink href={`/submissions/${id}/workbench#referrals`}>Clear {openReferrals.length} open referral{openReferrals.length === 1 ? "" : "s"} on the workbench</RowLink> to quote.</>}
                 </p>
               ))}
-              {latest && !policy && !(ready && quoteCurrent) && <p className="text-xs text-slate-500">Bind from the <RowLink href={`/submissions/${id}/workbench`}>workbench</RowLink> once the broker confirms.</p>}
+              {latest && !policy && bindable && !(ready && quoteCurrent) && <p className="text-xs text-slate-500">Bind from the <RowLink href={`/submissions/${id}/workbench`}>workbench</RowLink> once the broker confirms.</p>}
             </div>
           </Section>
 
