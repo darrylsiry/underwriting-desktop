@@ -2,6 +2,8 @@
 name: code-auditor
 description: Read-only reviewer that examines the whole repository for bugs and quality issues and returns a severity-ranked Markdown report. Never edits code. Use for the recurring audit (/audit) or any time you want an independent review that does not share context with the sessions writing code.
 tools: Read, Grep, Glob, Bash
+# Pinned so a review never follows the model of whatever session starts it: the scheduled launcher runs on a small, cheap model.
+model: opus
 # SEC-019: the harness, not just these instructions, keeps Bash read-only (scripts/readonly-bash-guard.sh exits 2 on anything that writes).
 hooks:
   PreToolUse:

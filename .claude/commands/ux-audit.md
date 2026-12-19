@@ -38,7 +38,8 @@ Steps:
    `general-purpose` agent instead and paste the full contents of
    `.claude/agents/ux-reviewer.md` (everything below the frontmatter) as its
    prompt, followed by the sentence above. State the hard rules again so it
-   stays read-only.
+   stays read-only. Give that agent the model `opus`: the pin in the agent
+   file does not reach a `general-purpose` agent.
 3. Take the subagent's final message. If it is not a report starting with
    `# UX review: Underwriting Desktop`, do not write anything; tell the user
    what came back instead and stop.

@@ -1190,3 +1190,19 @@ read this to replay the build quickly.
   - **The UX fingerprint now covers more files,** so the next `/ux-audit` reports CHANGED once.
 - **How to show it:** on an intake in review, add `CA` to States of operation and make the general aggregate $1,000,000, then Save corrections: each field gets an amber line ("Rates 2026.1 don't cover CA"; "With $1,000,000 each occurrence, rates 2026.1 carry $2,000,000 or $3,000,000"). Accept it. On the workbench, Limits is one select with that pair marked "not on rates 2026.1"; Save & rate is refused under States of operation. Remove CA, pick $1,000,000 / $2,000,000, and it rates. Add CA back and Save & rate: refused under the field, and the premium stays.
   - **Gotcha for the demo:** "Not a nine-digit FEIN" shows on a value read from the documents. A FEIN typed on intake is a correction, which settles the flag, so typing "Applied for" shows nothing.
+
+## Tooling: the code audit runs only when code changed, and the reviewers are pinned to Opus
+- **Prompt used:** "Apply the fixes", after a look at how much the scheduled reviews were using.
+- **What changed:** The code audit has the change check the security and UX reviews already had: `scripts/code-review-fingerprint.sh check` before the audit, `record` after the report is written. `/audit` and its scheduled run skip when the code is as it was at the last audit (`/audit force` audits anyway). The three scheduled reviewers (`code-auditor`, `security-reviewer`, `ux-reviewer`) carry `model: opus`, so a review no longer follows the model of whatever session starts it.
+- **Files:** `scripts/code-review-fingerprint.sh`, `.claude/commands/{audit,security-audit,ux-audit}.md`, `.claude/agents/{code-auditor,security-reviewer,ux-reviewer}.md`, `.gitignore`
+- **Commit:** `tooling: the code audit runs only when code changed, and the reviewers are pinned to Opus`
+- **Decisions:**
+  - **Why.** The code audit ran every four hours with no check, and audited the same commit 50 times in eight days. No model was set anywhere, so every review, and every run that only found nothing had changed, used the app's default model.
+  - **Outside the repo.** The schedules live in the desktop app, not here. The code audit is now daily, and all three scheduled sessions start on Haiku: that session only runs the check and, when something changed, starts the reviewer on Opus and saves its report.
+  - **A copy of the security script, with its own state** (`.claude/code-review/last-run`, ignored like the other two). Both reviews cover the whole repo, and separate state means neither can reset the other's.
+  - **The fallback agent is told its model too.** The pin in an agent file doesn't reach the `general-purpose` agent the commands fall back to, so each command says to give it Opus.
+  - **The UAT tester isn't pinned.** It isn't scheduled.
+- **Dead ends / gotchas:**
+  - **A commit counts as a change,** because the fingerprint includes HEAD. This commit triggers one code audit and one security review.
+  - **Recording a state as audited is a claim.** `record` was run by hand once, on the working tree before this commit, because that day's report already covered the same commit; the new script itself had not been audited then.
+- **For the live repo:** give each scheduled reviewer a change check and a pinned model when it is first set up.

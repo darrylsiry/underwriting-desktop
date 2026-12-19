@@ -1,6 +1,6 @@
 ---
-description: Run the read-only code auditor over the whole repo and refresh docs/CODE_REVIEW.md
-allowed-tools: Agent, Read, Write, Bash(git rev-parse:*), Bash(git log:*), Bash(date:*)
+description: Run the read-only code auditor over the whole repo (only if code changed) and refresh docs/CODE_REVIEW.md
+allowed-tools: Agent, Read, Write, Bash(scripts/code-review-fingerprint.sh:*), Bash(git rev-parse:*), Bash(git log:*), Bash(date:*)
 ---
 
 Run an independent, read-only audit of this repository and refresh the review
@@ -16,7 +16,12 @@ Rules for you, the orchestrator:
   report is written to the file as-is.
 
 Steps:
-1. Spawn the `code-auditor` subagent (the Agent tool with
+1. Run `scripts/code-review-fingerprint.sh check`. If the first word of the
+   output is `UNCHANGED` and the argument to this command is not `force`,
+   print one line: "No code changes since the last code audit
+   (<last_reviewed>, commit <commit>). Skipping. Run `/audit force` to audit
+   anyway." Then stop. Otherwise continue.
+2. Spawn the `code-auditor` subagent (the Agent tool with
    `subagent_type: "code-auditor"`) with this prompt:
    "Audit the repository at $PWD now. Follow your instructions in full: read
    every in-scope source file, re-verify every finding in the existing
@@ -26,12 +31,17 @@ Steps:
    `general-purpose` agent instead and paste the full contents of
    `.claude/agents/code-auditor.md` (everything below the frontmatter) as its
    prompt, followed by the sentence above. Set its tools to read-only use by
-   stating the hard rules again.
-2. Take the subagent's final message. If it is not a report starting with
+   stating the hard rules again. Give that agent the model `opus`: the
+   pin in the agent file does not reach a `general-purpose` agent.
+3. Take the subagent's final message. If it is not a report starting with
    `# Code review: Underwriting Desktop`, do not write anything; tell the user
    what came back instead and stop.
-3. Write the report verbatim to `docs/CODE_REVIEW.md` (overwrite).
-4. In chat, print: the Summary table, then every Critical and High finding
+4. Write the report verbatim to `docs/CODE_REVIEW.md` (overwrite).
+5. Run `scripts/code-review-fingerprint.sh record` so the next run can tell
+   whether code changed.
+6. In chat, print: the Summary table, then every Critical and High finding
    in full, then one line per Medium/Low/Suggestion item (ID and title), then
    the Resolved list, then the Coverage notes. End with the path
    `docs/CODE_REVIEW.md` so the user can hand it to a coding agent.
+
+Argument: $ARGUMENTS
