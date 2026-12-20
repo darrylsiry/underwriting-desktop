@@ -231,6 +231,41 @@ test("the ledger keeps history across runs: closed by the reviewer, fixed by a c
   assert.equal(JSON.stringify(l), before);
 });
 
+test("a note under Resolved about a finding the same run still lists is a partial fix: it stays open", () => {
+  const l = emptyLedger();
+  const r1 = parseReport("code", CODE_1);
+  foldReport(l, r1, r1.runAt!);
+  // The shape of the security run of 2026-12-11, which closed three findings it still listed.
+  const narrowed = parseReport("code", codeRun("2026-10-31 20:21", `## Medium
+
+### CR-066 — The desk's "New business" tile counts renewals
+- **Status:** Open (first seen 2026-10-30)
+
+## Low
+
+### CR-077 — Claim statuses match substrings
+- **Status:** Open (first seen 2026-10-30)
+
+## Resolved since last run
+
+None fully. One finding was narrowed and stays open for what remains:
+
+- **CR-066:** the tile no longer counts renewals bound elsewhere (commit \`727146e\`).
+- **CR-069 — A GL push stamps batches outside a transaction** — resolved in \`aa32db3\`: one transaction.
+`));
+  foldReport(l, narrowed, narrowed.runAt!);
+
+  assert.equal(l.items["CR-066"].status, "open", "listed as open in the same run");
+  assert.equal(l.items["CR-066"].closedAt, null);
+  assert.equal(l.items["CR-066"].closedNote, "");
+  assert.equal(l.items["CR-069"].status, "resolved", "not listed any more, and noted as resolved");
+  assert.equal(l.runs.at(-1)!.closed, 1, "the run closed one finding, not two");
+  // The page folds the report on disk over the ledger again: same answer.
+  const code = activityView(l, { code: narrowed }).agents[0];
+  assert.deepEqual(code.open.map((i) => i.id), ["CR-066", "CR-077"]);
+  assert.deepEqual(code.resolved.map((i) => i.id), ["CR-069"]);
+});
+
 test("the page view: open by severity, closed lists, fixes landed after the run, totals", () => {
   const l = emptyLedger();
   const r1 = parseReport("code", CODE_1);

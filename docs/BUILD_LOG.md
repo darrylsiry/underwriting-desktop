@@ -1206,3 +1206,19 @@ read this to replay the build quickly.
   - **A commit counts as a change,** because the fingerprint includes HEAD. This commit triggers one code audit and one security review.
   - **Recording a state as audited is a claim.** `record` was run by hand once, on the working tree before this commit, because that day's report already covered the same commit; the new script itself had not been audited then.
 - **For the live repo:** give each scheduled reviewer a change check and a pinned model when it is first set up.
+
+## Fix: a finding a run still lists stays open, whatever its "Resolved since last run" section says about it
+- **Prompt used:** "Fix it", after App Tests showed SEC-007, SEC-008 and SEC-032 as resolved from 2026-12-11 to 2026-12-19 while the security report listed all three as open.
+- **What changed:** `foldReport` drops a resolved note for a finding the same run lists as open, and the run's closed count leaves it out. A new test folds a run shaped like the one that went wrong.
+- **Why it failed:** the security run of 2026-12-11 wrote "None fully. Three findings were narrowed by step-36 and stay open for what remains" under "Resolved since last run", with one bullet per finding. The reader takes every `- **ID** …` bullet in that section as a closure, and the fold applied closures after the listing, so the closure won. The next run to say anything about them (2026-12-19) listed them open with no note, which put them back.
+- **Files:** `web/src/lib/agent-ledger.ts`, `web/src/lib/agent-reports.test.ts`, `docs/BUILD_LOG.md`
+- **Commit:** `fix: a finding a run still lists stays open, whatever its Resolved section says about it`
+- **Decisions:**
+  - **The listing wins.** A finding with its own `### ID` heading and an open status is the reviewer saying it is open. A wrongly open finding gets checked again next run; a wrongly resolved one drops off the list nobody rereads.
+  - **In the fold, not the reader.** The reader still reports what the section says. The fold already knows which findings the run lists, and the page folds through the same function, so both agree.
+  - **Only resolved notes.** Declined and accepted are a person's decision, written into the report by hand; those still close a finding the reviewer lists.
+  - **The stored ledger is left as it is.** It was already right again after the 2026-12-19 runs, and a rebuild with the fix changes nothing. Its record of the 2026-12-11 run still says 3 closed: run records are written once.
+- **Dead ends / gotchas:**
+  - **This change triggers a security review and a code audit,** twice if it is committed after the next scheduled run: once for the working tree, once for the new commit.
+  - **The deployed page folds with the code it was built from.** Security reports aren't shipped, so its security card reads the published ledger, which this machine builds. Code and UX reports are shipped and folded there, so those two follow this fix only after the next deploy.
+- **For the live repo:** when the fold applies a run's closures, skip any finding the same run lists as open.

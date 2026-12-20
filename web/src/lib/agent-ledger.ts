@@ -67,9 +67,10 @@ function close(item: LedgerItem, status: Exclude<ItemStatus, "open">, at: string
 
 /**
  * Fold one run's report into the ledger, as of `at` (the run's time). What it lists updates the
- * item; what it closes is closed; anything this agent had open before and the run no longer
- * mentions is closed as "No longer reported" (or "Fixed", with the commit, when a commit citing
- * it landed in between). Older information never overwrites newer, so folding is idempotent.
+ * item; what it closes is closed, unless the same run still lists it as open; anything this
+ * agent had open before and the run no longer mentions is closed as "No longer reported" (or
+ * "Fixed", with the commit, when a commit citing it landed in between). Older information never
+ * overwrites newer, so folding is idempotent.
  */
 export function foldReport(l: Ledger, r: ParsedReport, at: string): Ledger {
   const mentioned = new Set<string>();
@@ -97,7 +98,12 @@ export function foldReport(l: Ledger, r: ParsedReport, at: string): Ledger {
     else cur.lastSeen = at;
   }
 
-  for (const c of r.closed) {
+  // A note under "Resolved since last run" about a finding the same run still lists as open is a
+  // partial fix ("narrowed, stays open for what remains"), not a closure: the listing wins.
+  const stillOpen = new Set(r.items.filter((i) => i.status === "open").map((i) => keyOf(r.agent, i.id, i.title)));
+  const closed = r.closed.filter((c) => !(c.status === "resolved" && stillOpen.has(keyOf(r.agent, c.id, c.title))));
+
+  for (const c of closed) {
     const key = r.agent === "uat" ? keyOf("uat", c.id, c.title) : c.id;
     mentioned.add(key);
     const cur = l.items[key];
@@ -121,7 +127,7 @@ export function foldReport(l: Ledger, r: ParsedReport, at: string): Ledger {
   }
 
   if (r.run && !l.runs.some((x) => x.agent === r.agent && x.run === r.run)) {
-    l.runs.push({ agent: r.agent, run: r.run, runAt: r.runAt ?? at, commit: r.commit, open: r.items.filter((i) => i.status === "open").length, closed: r.closed.length });
+    l.runs.push({ agent: r.agent, run: r.run, runAt: r.runAt ?? at, commit: r.commit, open: r.items.filter((i) => i.status === "open").length, closed: closed.length });
     l.runs.sort((a, b) => (a.runAt ?? "").localeCompare(b.runAt ?? ""));
   }
   return l;
